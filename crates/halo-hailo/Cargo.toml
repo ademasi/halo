@@ -1,0 +1,22 @@
+[package]
+name = "halo-hailo"
+description = "Backend traits for the Hailo-10H, a deterministic fake backend and (feature \"hailo\") the HailoRT backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Real HailoRT backend: compiles cpp/*.cc and links libhailort (the Hailo host only).
+hailo = ["dep:minijinja", "dep:minijinja-contrib"]
+
+[dependencies]
+halo-proto.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+minijinja = { workspace = true, optional = true }
+minijinja-contrib = { workspace = true, optional = true }
+
+[build-dependencies]
+cc.workspace = true

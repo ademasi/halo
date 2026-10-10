@@ -1,0 +1,340 @@
+# halo design
+
+halo is two programs. `halod` runs on the machine that holds a Hailo-10H, owns the chip, loads
+models on demand and answers OpenAI-, Anthropic- and flm-transcribe-compatible HTTP APIs plus a
+few vision routes of its own. `halo` is a console client that can run anywhere on the network:
+a live dashboard and one-shot commands. They talk HTTP; nothing else is shared.
+
+This document covers how halod is built and why, and what the Hailo-10H does that shaped it.
+[README.md](../README.md) covers installation and usage; [MODELS.md](../crates/halo-hailo/MODELS.md)
+lists the GenAI HEFs with their sizes.
+
+Out of scope: TTS, text embeddings, video input to the VLM, the Ollama `/api/chat` API, more
+than one accelerator per server.
+
+## 1. Workspace
+
+```
+crates/halo-proto    serde types shared by server and client, no I/O
+crates/halo-hailo    backend traits, a deterministic fake backend (default) and the HailoRT
+                     backend (feature "hailo": a C++ shim in cpp/ over the HailoRT C++ API)
+crates/halo-vision   pure-Rust pre/post-processing: letterbox, resize, NMS parsing, SCRFD
+                     decoding, face alignment, top-k, COCO and ImageNet labels
+crates/halod         the server (tokio + axum)
+crates/halo          the client (tokio + reqwest + ratatui + crossterm)
+deploy/halod.service systemd user unit
+tests/contract       the official anthropic/openai SDKs and flm-transcribe against halod --fake
+```
+
+Everything builds and every test passes without the `hailo` feature, on any Linux machine, using
+the fake backend. Only the Hailo host builds with `--features hailo`.
+
+## 2. Backend contract (`halo-hailo`)
+
+HailoRT objects are blocking and not `Sync`. The model manager gives every loaded model its own
+OS thread and only touches it from there, so the model traits are `Send` but not `Sync`. These
+traits are all `halod` sees of the hardware:
+
+```rust
+pub trait Device: Send + Sync {            // one per process, shared by every model thread
+    fn info(&self) -> DeviceInfo;          // arch ("HAILO10H"), firmware version
+    fn temperature_c(&self) -> Option<f32>;
+    fn open_asr(&self, hef: &Path) -> Result<Box<dyn Asr>>;
+    fn open_llm(&self, hef: &Path) -> Result<Box<dyn Llm>>;
+    fn open_vlm(&self, hef: &Path) -> Result<Box<dyn Vlm>>;
+    fn open_net(&self, hef: &Path) -> Result<Box<dyn Net>>;   // classic vision, InferModel API
+    fn host_mb_estimate(&self, hef: &Path) -> u64;            // RAM peak of a load
+    fn lost(&self) -> bool;                // the runtime lost the device for good
+    fn memory_mb(&self) -> Option<u64>;    // the accelerator's own memory
+}
+
+pub trait Asr: Send {   // 16 kHz mono f32 of any length; segments and progress go to the sink
+    fn transcribe(&mut self, pcm16k: &[f32], o: &AsrOptions,
+                  sink: &mut dyn FnMut(AsrEvent) -> ControlFlow<()>) -> Result<Vec<Segment>>;
+}
+
+pub trait Llm: Send {   // stateless: the context is cleared before every request
+    fn generate(&mut self, messages: &[String], tools: &[String], p: &GenParams,
+                sink: &mut dyn FnMut(&str) -> ControlFlow<()>) -> Result<GenStats>;
+    fn count_tokens(&mut self, messages: &[String], tools: &[String]) -> Result<u32>;
+    fn max_context(&self) -> u32;
+}
+
+pub trait Vlm: Llm {
+    fn frame_shape(&self) -> (u32, u32, u32);   // (h, w, c); callers resize frames to it
+    fn generate_vision(&mut self, messages: &[String], tools: &[String], frames: &[Frame],
+                       p: &GenParams, sink: &mut dyn FnMut(&str) -> ControlFlow<()>)
+                       -> Result<GenStats>;
+}
+
+pub trait Net: Send {
+    fn input_shape(&self) -> (u32, u32, u32);
+    fn infer(&mut self, frame: &Frame) -> Result<Vec<Tensor>>;   // dequantized outputs
+}
+```
+
+Messages are OpenAI-style JSON objects, one string per message. `ControlFlow::Break` from a sink
+aborts the generation (or the transcription, at the next chunk boundary).
+
+**HailoRT backend.** One process-wide `VDevice`, created with group id `"SHARED"` and the
+scheduler on. The C++ shim (`cpp/genai.cc`, `cpp/net.cc`) exposes a small `extern "C"` API,
+turns exceptions into status codes and does nothing clever; chunking, retries, stop sequences,
+prompt rendering and token counting live in Rust:
+
+- The model's own Jinja chat template is rendered on the host (minijinja) and tokenized with the
+  model, so a prompt that does not fit is refused before it reaches the chip and `max_tokens`
+  is clamped to what is left.
+- Qwen3-VL's VLM API takes no tools, so the backend writes the tool block into the system
+  message the way the model's template does. The model answers with `<tool_call>` JSON, parsed
+  by `halod`.
+- Image parts become `{"type":"image"}` placeholders, placed before the text of their message
+  as in Hailo's VLM example. Frames are scaled to cover the model's frame size and
+  center-cropped, not stretched.
+- Whisper audio is cut into chunks of at most 6 s (§6).
+
+**Fake backend.** Deterministic and fast. ASR returns `"fake segment N"` for every 10 s window
+that is not silent; the LLM streams the last message's words reversed (or a `<tool_call>` to the
+first tool when tools are given); the VLM has 512×288 frames and answers `"fake image WxH"`; nets
+return fixed tensors in the real output layouts. `HALO_FAKE_DELAY_MS` slows every step down.
+`halod --fake` serves it, which is what the contract tests and the client tests run against.
+
+## 3. Model manager
+
+The catalog comes from the server config (`$XDG_CONFIG_HOME/halod/config.json`; README lists
+every key). Kinds: `asr`, `llm`, `vlm`, `detect`, `face`, `embed`, `classify`. The seed catalog
+has Whisper Small/Base/Tiny, Qwen3-VL-2B (the default for every chat and image request),
+Qwen3-1.7B (by name only), YOLOv8n, YOLOv11s, SCRFD-10G and ArcFace MobileFaceNet. Relative
+`hef` paths resolve against `models_dir`, which is also where `pull` downloads.
+
+Model states: `absent` (no file), `downloading`, `unloaded`, `loading`, `ready`, `busy`,
+`unloading`, `error`.
+
+- **Load on first use.** Nothing loads at start (unless `pinned`). A request for an unloaded
+  model loads it and waits; the client shows a `loading model` row meanwhile. One load runs at
+  a time so the RAM guard sees the previous load's cost.
+- **Queues.** One FIFO queue and one thread per loaded model, one request at a time per model,
+  at most 32 waiting (then 503). Requests to different models run concurrently; the Hailo
+  scheduler shares the chip.
+- **Aliases.** Any `gpt-*`, `claude-*` or unknown chat model name maps to `default_chat`, or to
+  `default_vlm` when the request carries images. `whisper-1` and `whisper-v3` map to
+  Whisper-Small.
+- **RAM guard.** Before a load, if `MemAvailable − host_mb < min_free_mb`, idle vision nets are
+  unloaded (least recently used first), then the load is refused with 503. `host_mb` is the
+  load's peak, not its steady state (§6).
+- **Vision nets** unload in-process after `vision_idle_unload_s`. GenAI models never do; see
+  the next section.
+- **Device health.** The temperature is read every second off the async threads. After three
+  failed reads the device is flagged in the status and loads get 503 until it answers again.
+  When the runtime reports the device lost, halod exits with status 1 and systemd starts a new
+  one.
+- **Records.** Every request gets a record (model, peer, state, progress, tokens, tok/s, audio
+  seconds, real-time factor, error). The last 200 are kept in memory for the dashboard.
+
+## 4. Process recycling
+
+On the 10H, an LLM or VLM opened after another GenAI model was closed **in the same process**
+fails, and closing a GenAI model returns almost none of its device memory (§6). So halod never
+closes an ASR, LLM or VLM while it runs. To free the chip it restarts:
+
+1. A recycle is requested by `POST /halo/models/{id}/unload` of a loaded GenAI model (answered
+   202 with `"restarting": true`), by every loaded GenAI model being idle for
+   `genai_idle_recycle_s` (600 s) with nothing running or queued, by a failed GenAI load, or by
+   a model thread that panicked.
+2. From then on new requests get 503 with `Retry-After: 5`; running requests finish.
+3. Once nothing runs, halod closes every model and exits with status 75 (`EX_TEMPFAIL`).
+4. systemd (`SuccessExitStatus=75`, `RestartForceExitStatus=75`, `Restart=on-failure`) starts a
+   fresh halod with nothing loaded. From `halo unload` to a halod answering again took 3.5 s.
+
+The official SDKs retry a 503 after `Retry-After`, so clients mostly see a pause. `halo unload`
+waits for the new process and reports how long the restart took.
+
+Start-up is patient: one halod per user (`$XDG_RUNTIME_DIR/halod.lock`), and if the device does
+not open (it can refuse for minutes after a halod that wedged it exits), halod retries for about
+5 minutes with backoff (5 s doubling to 60 s). Meanwhile a stand-in server answers every request
+with 503 and the reason, and `/health` with `"npu_available": false`. Then it exits and systemd
+tries again (`StartLimitIntervalSec=0`).
+
+## 5. HTTP API
+
+Auth: `Authorization: Bearer <token>` or `x-api-key: <token>` on every route but `/health`.
+OpenAI routes return OpenAI error JSON, Anthropic routes Anthropic error JSON. A prompt that does
+not fit the 2048-token context is a 400 whose message gives both numbers. Every 503 carries
+`Retry-After: 5`; other 4xx carry `x-should-retry: false` so the SDKs do not retry a 409.
+
+**OpenAI.** `POST /v1/chat/completions` (text and `image_url` parts with `data:` URIs, `stream`,
+`stream_options.include_usage`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`,
+`seed`, `stop`, `tools` → `tool_calls`, `reasoning_effort` → `reasoning_content`).
+`GET /v1/models` and `/v1/models/{id}` add `kind`, `state` and `context_length`.
+`POST /v1/audio/transcriptions` and `/v1/audio/translations`: multipart `file`, `model`,
+`language`, `response_format` (json, text, verbose_json, srt, vtt), `stream`. With `stream=true`
+the answer is SSE, one event per segment as it is decoded (with OpenAI's `type`/`delta` fields),
+then `data: [DONE]`; keep-alive comments flow while the request waits. Audio is decoded in
+process: WAV, FLAC, MP3 and Ogg Vorbis, resampled to 16 kHz mono. Anything else (Opus, AAC) is
+refused with 415; clients re-send FLAC or WAV.
+
+**Anthropic.** `POST /v1/messages`: `system` (string or text blocks), `text`, base64 `image`,
+`tool_use` and `tool_result` blocks, `max_tokens`, `temperature`, `top_p`, `top_k`,
+`stop_sequences`, `tools`, `stream` with the full event sequence, `thinking`.
+`POST /v1/messages/count_tokens` counts the tools too.
+
+**Thinking.** A reply that opens with `<think>…</think>` has that block removed. It comes back
+only when asked for: Anthropic `thinking` → a `thinking` content block, OpenAI
+`reasoning_effort` (anything but `"none"`) → `reasoning_content`. Qwen3-VL-2B-Instruct never
+opened a `<think>` block in testing, even when asked to reason step by step.
+
+**Tool calls.** Calls are parsed from `<tool_call>…</tool_call>` and repaired against the
+declared tools before they reach the client: the 2B model writes `" arguments"`, `"City"` for
+`city`, `get Weather` for `get_weather`, single quotes.
+
+**flm-transcribe.** `GET /health` → `{"status":"ok"}` (with `"npu_available": false` while the
+device does not open). A probe without `stream` gets a JSON object, never `null`. A 415 makes
+flm-transcribe re-send the file as 16 kHz mono FLAC. `GET /api/ps` lists the loaded language
+models in Ollama's shape, the default chat model first.
+
+**Vision** (halo's own). JSON `{"model"?, "image": base64 or data: URI, "threshold"?, "top_k"?}`
+or multipart `image`. Inputs are letterboxed to the net; results are in original image pixels.
+
+- `POST /halo/vision/detect` → `{"model","width","height","ms","detections":[{"label",
+  "class_id","score","box":[x1,y1,x2,y2]}]}` (COCO labels, on-chip NMS).
+- `POST /halo/vision/faces` → `{"faces":[{"score","box","landmarks":[[x,y]×5]}]}` (SCRFD).
+- `POST /halo/vision/embed` → `{"embedding":[512 floats, L2-normalized]}`. A full image is
+  reduced to its largest face, aligned to 112×112.
+- `POST /halo/vision/classify` → `{"top":[{"label","class_id","score"}]}` (ImageNet labels; no
+  classifier ships in the seed catalog).
+
+**Control.** `GET /halo/status` is a snapshot: device (arch, firmware, temperature, host RAM,
+estimated Hailo memory, error), models with state and timings, queues, active and recent
+requests, `pid`, `started_at`, `rss_mb` and `restarting`. `GET /halo/events` is SSE: `status`
+every second, `model` on state changes, `request` on progress, `log` lines. The client renders
+from these only. `POST /halo/models/{id}/load|unload|pull` and
+`POST /halo/requests/{id}/abort` act.
+
+## 6. Hailo-10H findings
+
+Measured on a Raspberry Pi CM5 (8 GB RAM) with a Hailo-10H on a PCIe Gen2 x1 link,
+HailoRT 5.4.0, in 2026-10. They are why halod looks the way it does.
+
+**One GenAI process per chip.** Two processes using GenAI (Speech2Text, LLM, VLM) at the same
+time can freeze the chip, even with the same VDevice group id. Classic vision nets can share the
+chip across processes when every process uses the same group id; the default group is exclusive
+and a second process then fails with `HAILO_OUT_OF_PHYSICAL_DEVICES` (74). Stop halod before
+running anything else that uses GenAI on the chip, test binaries included.
+
+**No second LLM/VLM in a process.** Inside one process, an LLM or VLM opened after another one
+was closed fails (`HAILO_COMMUNICATION_CLOSED` while its HEF streams in, or
+`HAILO_SHUTDOWN_EVENT_SIGNALED`), even when it is the same model minutes later, and the chip can
+stay degraded until the process exits. Closing a GenAI model also gives back almost none of its
+device memory (Qwen2.5-1.5B: 70 of 2500 MB). The first GenAI load of a fresh process always
+worked. Hence the recycle in §4.
+
+**One LLM/VLM at a time.** Whisper coexists with one LLM or VLM; two LLM/VLMs in one process do
+not. halod answers 409 for a second one instead of swapping.
+
+**No soft reset.** Soft reset is not implemented on the 10H, so a degraded chip cannot be reset
+from userspace. Exiting the process is the recovery halod relies on; right after a wedged chip
+the device may refuse to open for a while (once, several minutes), hence the patient start-up.
+
+**Speech2Text.**
+
+- The language is detected once per generate call, from the first 10 s window, and is not
+  returned. A long buffer in one call is decoded entirely in that language.
+- At most 32 tokens are decoded per 10 s window (the decoder is compiled for 64 positions and
+  sampled at half). Fast speech silently loses the end of the window. halod therefore cuts the
+  audio into chunks of at most 6 s at the quietest 200 ms, one generate call each: 6 s chunks
+  gave ~9 % more words than 30 s chunks for ~3 % more time. Silent chunks are skipped.
+- There is no temperature fallback and no no-speech check, so a chunk can loop ("par par par
+  …"). A looping chunk is re-run with repetition penalty 1.2. Using 1.2 everywhere mangles
+  apostrophes (the penalty window is 8 tokens), so it is only applied on the re-run.
+- With the language forced to French, Whisper-Small still sometimes renders a phrase in
+  English, more often with long chunks.
+
+**LLM/VLM runtime.**
+
+- All Hailo GenAI LLMs and VLMs have a 2048-token context and are ~2B parameters or less. All
+  are A8W4 except Qwen3-VL (A16W4).
+- The runtime does not check the prompt against the context: a 2200-token prompt is accepted and
+  produces garbage. halod counts first and refuses.
+- End-of-turn tokens (`<|im_end|>`, `<|endoftext|>`) come back from `read()` as text; the shim
+  drops them. After an abort or `max_tokens`, the runtime injects a recovery sequence
+  (`<|im_end|>`) into the context; halod sets it to empty since every request starts from a
+  cleared context.
+- After `abort()`, `generation_status()` still reports `GENERATING`.
+- Qwen3-VL-2B frames are 512 wide × 288 high, uint8 RGB; an image costs 144 context tokens
+  (16 px patches merged 2×2). Text-only generation with zero frames works, so one model serves
+  both. Its defaults sample (temperature 0.7, top_p 0.8, top_k 20).
+- Prefill runs at roughly 250 tokens/s: a 2200-token prompt took 8.3 s to the first token.
+
+**Speeds and load times.**
+
+| model | load | first token | decode | halod RSS |
+|---|---:|---:|---:|---:|
+| Qwen3-VL-2B-Instruct | 13.2–13.3 s | 0.66 s (short prompt) | 4.6–4.7 tok/s | 44 MB with it loaded |
+| Qwen3-1.7B-Instruct | 10–15 s | | | |
+| Qwen2.5-1.5B-Instruct | 9.0–9.6 s | 0.37 s (34-token prompt) | 7.0–7.2 tok/s | ~160 MB |
+| Qwen2-VL-2B-Instruct | 12.9–13.3 s | 0.70 s (one 336×336 image) | 6.3 tok/s | ~170 MB |
+| Whisper-Small | 3.0–3.4 s | | 0.39–0.47 × real time | ~240 MB |
+| Whisper-Base, Whisper-Tiny | 1–2 s | | | |
+| YOLO, SCRFD, ArcFace | < 0.5 s | | | |
+
+Whisper real-time factors on 5 minutes of French speech with 6 s chunks: Tiny 0.16, Base 0.14,
+Small 0.42. On a 1 h recording Whisper-Small ran at 0.46 × real time with the chip at 78–81 °C.
+For French, Small is readable, Base drops content and Tiny is garbled.
+
+Vision nets, frames per second with `hailortcli run2` on the same Gen2 x1 link: ArcFace
+MobileFaceNet ~2990, ResNet-v1-18 ~1700, SCRFD-10G ~253, YOLOv8n ~228, YOLOv11s ~141. Several
+nets share the chip round-robin: two nets together run at ~70 % of their solo speed each, with
+a higher total.
+
+**Memory.** Weights live in the 10H's own 8 GB, so the host side stays small: halod idles at
+~20 MB and at ~45–65 MB with models loaded. Loading peaks higher. LLM/VLM HEFs are streamed to
+the chip in 64 MB pieces (one process loading Whisper-Small, Qwen2.5-1.5B and Qwen2-VL-2B peaked
+at 432 MB); Whisper and vision HEFs are read whole (Whisper-Small peaked at 425 MB). The default
+`host_mb` is therefore 400 MB for HEFs over 1 GB and the HEF size + 100 MB otherwise. Device
+memory per model, from `hailortcli monitor`, is about the HEF size × 1.1 + 30 MB (Whisper-Small
+439 MB, Qwen2.5-1.5B 2496 MB, Qwen2-VL-2B 3326 MB); the dashboard's Hailo memory figure is that
+estimate, not a reading.
+
+**Thermals.** With no heatsink, three vision nets at full load took the chip from 63 °C to
+~87 °C in five minutes with no throttling: throughput stayed flat.
+
+**Practicalities.**
+
+- With HailoRT 5.x the device node is `/dev/h1x-0`, created `root:root 0600` unless a udev rule
+  says otherwise; a rule making it `root:video 0660` plus membership in `video` is enough.
+- A systemd user manager started before the user joined `video` does not have the group, and
+  halod then fails with `EACCES`. Installing the binary setgid video (`install -m 2750 -g
+  video`) fixes that without restarting the user manager (with `NoNewPrivileges=no` for the
+  unit, since the setgid bit is ignored under `NoNewPrivileges=yes`).
+- `hailortcli run` does not support the 10H; use `hailortcli run2`.
+- The GenAI HEFs at `https://dev-public.hailo.ai/v5.4.0/blob/<file>` answer GET only; HEAD
+  returns 404. A ranged GET (`Range: bytes=0-0`) gives the size in `Content-Range`.
+
+## 7. Client
+
+`halo` without arguments opens the dashboard: a header (server, host RAM, halod RSS, estimated
+Hailo memory, temperature, active and queued requests), the model list, one progress row per
+live request, the newest log lines, a status line and key hints. It renders only from
+`/halo/events` and reconnects every 0.5 s while halod restarts. `Enter` opens the details of a
+model or request, which are built from memory and never cost a request.
+
+One-shot commands: `chat`, `see`, `transcribe`, `detect`, `models`, `pull`, `load`, `unload`.
+`transcribe` converts each input locally with ffmpeg to 16 kHz mono WAV, uploads it, streams the
+segments, writes `<stem>.txt` and `<stem>.srt` next to the input and never overwrites without
+`--force`. An interrupted file keeps its partial transcript under
+`$XDG_STATE_HOME/halo/partial/`, and the next run resumes where it stopped.
+
+The look follows the rules summarized in the README: the terminal's own palette, one meaning
+per color, no borders or emoji, progress rows packed left, a synchronized update per frame, and
+render tests at 60×20, 80×24 and 120×40.
+
+## 8. Tests
+
+- `cargo test --workspace`: unit tests, HTTP tests through axum, client tests against a mock
+  server and end to end against `halod --fake`, dashboard render tests.
+- `tests/contract/run.sh`: the official `anthropic` and `openai` Python SDKs, and flm-transcribe
+  when `FLM_TRANSCRIBE_DIR` is set, against `halod --fake` on a random port.
+- `tests/contract/real_chip.py`: the SDKs against a real halod, checking shapes and printing
+  timings.
+- Device tests behind `HALO_DEVICE=1` and `#[ignore]`: GenAI (`halo-hailo/tests/genai_device.rs`)
+  and vision (`halo-vision/tests/device.rs`). Run one GenAI test per process, with halod
+  stopped.

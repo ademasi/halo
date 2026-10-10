@@ -1,0 +1,312 @@
+# halo
+
+An inference server for the Hailo-10H M.2 AI accelerator, and a console client for it.
+
+- **`halod`** (Rust) runs on the machine that holds the Hailo-10H. It owns the chip, loads models
+  on demand and speaks the OpenAI and Anthropic APIs (chat, tools, images, transcription), the
+  transcription protocol of [flm-transcribe](#api), and a few vision routes of its own (object
+  detection, faces, face embeddings, classification).
+- **`halo`** runs anywhere on the network: a live dashboard (models, running requests, logs) and
+  one-shot commands (`chat`, `see`, `transcribe`, `detect`, model control).
+
+Models are Hailo's precompiled HEFs: Qwen3-VL-2B answers every chat and image request, Whisper
+transcribes, and YOLO, SCRFD and ArcFace serve the vision routes. Existing OpenAI or Anthropic
+clients work by pointing their base URL at halod.
+
+Design, internals and what we learned about the Hailo-10H: [docs/design.md](docs/design.md).
+GenAI model files and sizes: [crates/halo-hailo/MODELS.md](crates/halo-hailo/MODELS.md).
+
+## Requirements
+
+Server (the Hailo host):
+
+- Linux with a Hailo-10H and its PCIe driver (`hailo1x_pci`) and firmware, version 5.4.0.
+- HailoRT 5.4.0 userspace: `libhailort` and its headers **including the GenAI C++ API**
+  (`hailo/genai/llm/llm.hpp`, `vlm/vlm.hpp`, `speech2text/speech2text.hpp`).
+- Read/write access to the device node (`/dev/h1x-0`), see [Install](#install).
+- A C++17 compiler.
+- A few hundred MB of free host RAM: model weights live on the 10H's own memory.
+
+Both programs: Rust 1.97 or newer (edition 2024; `rust-version` in `Cargo.toml`).
+
+Client: ffmpeg, for `halo transcribe` (it converts inputs to 16 kHz mono WAV before upload).
+
+halo has been run on a Raspberry Pi CM5 (aarch64, 8 GB) with the Hailo-10H on a PCIe Gen2 x1
+link. Nothing in it is specific to the Pi.
+
+## Build
+
+```sh
+# On the Hailo host: the server with the real backend.
+cargo build --release -p halod --features hailo
+# HailoRT outside /usr? HAILORT_INCLUDE=<dir with hailo/> HAILORT_LIB=<dir with libhailort.so>
+
+# Anywhere: the client.
+cargo build --release -p halo        # or: cargo install --path crates/halo
+```
+
+Without `--features hailo`, halod builds everywhere but only runs with `--fake` (a deterministic
+stand-in for the chip, used by the tests).
+
+## Install
+
+Server, as a systemd user unit on the Hailo host:
+
+```sh
+install -D -m 2750 -g video target/release/halod ~/.local/bin/halod      # setgid video
+install -D -m 644 deploy/halod.service ~/.config/systemd/user/halod.service
+install -D -m 600 config.example.json ~/.config/halod/config.json        # set token, models_dir
+loginctl enable-linger "$USER"                                           # run without a login
+systemctl --user daemon-reload && systemctl --user enable --now halod
+journalctl --user -u halod -f
+```
+
+Device access: the node must be readable and writable by your user, e.g. with a udev rule
+`KERNEL=="h1x-*", GROUP="video", MODE="0660"` and `usermod -aG video "$USER"`. A systemd user
+manager that was already running when you joined `video` does not have the group, and halod
+then fails with `EACCES`. Either restart it (reboot, or restart `user@<uid>.service` as root),
+or rely on the setgid install above; the kernel ignores the setgid bit under the unit's
+`NoNewPrivileges=yes`, so that route also needs a drop-in:
+
+```sh
+systemctl --user edit halod      # [Service]
+                                 # NoNewPrivileges=no
+```
+
+The unit restarts halod when it exits with 75 (how halod frees the chip, see [Limits](#limits))
+or fails, never gives up, and caps its memory (`MemoryMax=2560M`, adjust to the host).
+
+Client:
+
+```sh
+cargo install --path crates/halo
+mkdir -p ~/.config/halo
+printf '{"server": "http://<hailo-host>:8840", "token": "<token>"}\n' > ~/.config/halo/config.json
+chmod 600 ~/.config/halo/config.json
+```
+
+## Configuration
+
+### Server: `$XDG_CONFIG_HOME/halod/config.json`
+
+`--config <file>` or `HALOD_CONFIG` selects another file. Unknown keys are ignored; missing keys
+take the defaults below. `config.example.json` is the full default catalog.
+
+| key | default | meaning |
+|---|---|---|
+| `listen` | `"0.0.0.0:8840"` | address to listen on (`--listen` overrides) |
+| `token` | `""` | API token; required unless `--fake` |
+| `models_dir` | `"$HOME/hailo/models"` | base for relative `hef` paths, and where `pull` downloads |
+| `min_free_mb` | `600` | RAM guard: a load may not leave less host RAM than this |
+| `vision_idle_unload_s` | `120` | idle time before a vision net unloads; `0` = never |
+| `genai_idle_recycle_s` | `600` | idle time of every loaded ASR/LLM/VLM before halod restarts to free the chip; `0` = never |
+| `default_chat` | `"qwen3-vl-2b"` | model for chat requests naming an unknown model (`gpt-*`, `claude-*`, …) |
+| `default_vlm` | `"qwen3-vl-2b"` | same, for requests carrying images |
+| `default_asr` | `"whisper-small"` | model for transcriptions naming an unknown model |
+| `default_system_prompt` | `"You are a helpful assistant. Answer in the language of the user's question; if unsure, answer in English. Be concise."` | system message added to chat requests that have none (without it Qwen3-VL-2B often answers image questions in Chinese); `""` = none |
+| `models` | the seed catalog | list of model entries, below |
+
+A model entry:
+
+| key | default | meaning |
+|---|---|---|
+| `id` | required | name used in requests and by the client |
+| `kind` | required | `asr`, `llm`, `vlm`, `detect`, `face`, `embed` or `classify` |
+| `hef` | required | path: absolute, `~/`-relative or relative to `models_dir` |
+| `url` | none | where `pull` downloads the HEF from |
+| `pinned` | `false` | load at start and never unload for idleness or room |
+| `host_mb` | 400 for llm/vlm, else HEF size + 100 | host RAM the load peaks at, for the RAM guard |
+| `device_mb` | HEF size × 1.1 + 30 | Hailo memory the model takes, for the dashboard estimate |
+| `aliases` | `[]` | other names that select this model |
+
+Ids and aliases must be unique, case-insensitively.
+
+Server environment: `RUST_LOG` (default `info` in the unit), `HALO_FAKE_DELAY_MS` (slows the
+fake backend down, for testing). halod refuses to start a second instance for the same user
+(`$XDG_RUNTIME_DIR/halod.lock`).
+
+### Client: `$XDG_CONFIG_HOME/halo/config.json`
+
+`{"server": "http://<hailo-host>:8840", "token": "…"}`, mode 600 (the client warns otherwise).
+Precedence: `--server` / `--token` flags, then `HALO_SERVER` / `HALO_TOKEN`, then the file, then
+the default server `http://localhost:8840`. A server without a scheme gets `http://`.
+
+`HALO_ACCENT` sets the accent color (a color name, palette index or `#rrggbb`); `NO_COLOR`
+turns colors off in one-shot output. Partial transcripts live in `$XDG_STATE_HOME/halo/partial/`.
+
+## Models
+
+| id | kind | serves | first load |
+|---|---|---|---:|
+| `qwen3-vl-2b` | vlm | every chat and image request (`gpt-*`, `claude-*`, any unknown name) | ~13 s |
+| `whisper-small` | asr | transcriptions (`whisper-1`, `whisper-v3`) | ~3 s |
+| `whisper-base`, `whisper-tiny` | asr | by name | 1–2 s |
+| `qwen3-1.7b` | llm | by name only | 10–15 s |
+| `yolov8n`, `yolov11s` | detect | `/halo/vision/detect` | < 0.5 s |
+| `scrfd_10g` | face | `/halo/vision/faces`, `/halo/vision/embed` (to find the face) | < 0.5 s |
+| `arcface_mobilefacenet` | embed | `/halo/vision/embed` | < 0.5 s |
+
+Every entry has a download URL. `halo pull <id>` (or `p` in the dashboard) downloads a missing
+HEF into `models_dir` on the server. To fetch them by hand instead:
+
+- GenAI models: `https://dev-public.hailo.ai/v5.4.0/blob/<file>`, e.g. `Whisper-Small.hef`,
+  `Qwen3-VL-2B-Instruct.hef` (GET only; HEAD returns 404).
+- Vision nets: `https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/<id>.hef`.
+
+Nothing is loaded when halod starts. Each model loads on its first request, which waits for the
+load. A classifier (e.g. `resnet_v1_18`, from the model zoo URL above) can be added to `models`
+with `"kind": "classify"`.
+
+## Console client
+
+```sh
+halo                                    # dashboard
+halo chat "Write a haiku about rain."   # streams the reply; --model, --image, --max-tokens; - reads stdin
+halo see photo.jpg "What is this?"      # image + question to the VLM; --model, --max-tokens
+halo transcribe meeting.ogg --lang fr   # ffmpeg → 16 kHz WAV → Whisper; writes meeting.txt + meeting.srt
+halo detect photo.jpg --model yolov11s  # label, score and box per object; --threshold
+halo models                             # catalog with each model's state
+halo pull qwen3-1.7b                    # download a HEF that is not on disk
+halo load yolov8n
+halo unload qwen3-vl-2b                 # frees the chip: halod restarts with nothing loaded
+```
+
+Global flags: `--server`, `--token`, `--json` (machine-readable output), `-q`/`--quiet` (only
+results and failures). `transcribe` takes several files, never overwrites `.txt`/`.srt` without
+`--force`, and an interrupted file resumes where it stopped. `--model` defaults to the server's
+`default_asr` / `default_chat` (`default_vlm` with `--image`).
+
+Dashboard keys:
+
+| key | action |
+|---|---|
+| `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` | move |
+| `Tab` | switch between the model list and the activity rows |
+| `Enter`, `→` | details of the selected model or request |
+| `Esc`, `←`, `h` | back |
+| `l` / `u` / `p` | load / unload / pull the selected model |
+| `x` | abort the selected live request |
+| `r` | refresh |
+| `q`, `Ctrl-C` | quit |
+
+## API
+
+Base URL `http://<hailo-host>:8840`. Every route but `/health` wants `Authorization: Bearer
+<token>` or `x-api-key: <token>`.
+
+| route | compatible with | notes |
+|---|---|---|
+| `POST /v1/chat/completions` | OpenAI SDK | stream, `stream_options.include_usage`, tools (`tool_calls`), `image_url` parts, `stop`, `seed`, `reasoning_effort` → `reasoning_content` |
+| `GET /v1/models`, `GET /v1/models/{id}` | OpenAI SDK | adds `kind`, `state`, `context_length` |
+| `POST /v1/audio/transcriptions`, `/v1/audio/translations` | OpenAI SDK, flm-transcribe | json, text, verbose_json, srt, vtt; `stream=true` → SSE segments + `[DONE]` |
+| `POST /v1/messages` | Anthropic SDK | stream, tools (`tool_use`/`tool_result`), base64 `image` blocks, `stop_sequences`, `thinking` → `thinking` blocks |
+| `POST /v1/messages/count_tokens` | Anthropic SDK | counts the tools too |
+| `GET /api/ps` | Ollama's shape, as flm-transcribe reads it | loaded language models, the default chat model first |
+| `GET /health` | flm-transcribe | `{"status":"ok"}`; `"npu_available": false` while the device does not open |
+| `POST /halo/vision/{detect,faces,embed,classify}` | halo | JSON `{"image": base64 or data: URI, "model"?, "threshold"?, "top_k"?}` or multipart `image` |
+| `GET /halo/status`, `GET /halo/events` (SSE) | halo | what the dashboard shows |
+| `POST /halo/models/{id}/{load,unload,pull}`, `POST /halo/requests/{id}/abort` | halo | unloading a GenAI model → 202 and a restart |
+
+flm-transcribe is a meeting transcription client; halod implements the server side it expects
+(streamed segments, `/health`, `/api/ps`, the 415 → FLAC retry).
+
+Known differences from the real APIs:
+
+- Images must be inline (`data:` URIs for OpenAI, `base64` sources for Anthropic); image URLs are
+  not fetched. `n > 1` is refused.
+- Audio: WAV, FLAC, MP3 and Ogg Vorbis are decoded. Opus and AAC are refused with 415, so
+  clients re-send FLAC or WAV (the `halo` client converts with ffmpeg first).
+- Tool calls come from a 2B model writing `<tool_call>` JSON. halod repairs the usual slips
+  (`" arguments"`, `"City"` for `city`, `get Weather`, single quotes) against the declared tools,
+  but complex schemas are beyond the model.
+- `thinking` / `reasoning_effort` are accepted; Qwen3-VL-2B-Instruct does not think, so there is
+  usually nothing to return. Anthropic `thinking` blocks carry an empty `signature`.
+- Status codes: 400 for a prompt over the context (both numbers in the message), 409 for a
+  second language model while one is loaded, 503 with `Retry-After: 5` while halod restarts, a
+  queue is full or memory is short (the SDKs wait and retry), other 4xx with
+  `x-should-retry: false`.
+
+## Limits
+
+- **2048-token context** per request, prompt and answer together, and **~2B-parameter models**:
+  that is what Hailo compiles for the 10H. Qwen3-VL-2B decodes at ~4.6 tok/s; an image costs
+  144 tokens (frames are 512×288).
+- **One language model at a time.** Qwen3-VL-2B answers text and images. A request for another
+  LLM while it is loaded gets 409; unload first.
+- **First-request load times:** Qwen3-VL ~13 s, Whisper-Small ~3 s, vision nets < 0.5 s.
+- **Restart instead of unload.** On the 10H, an LLM/VLM opened after another one was closed in
+  the same process fails, and closing a GenAI model frees almost none of its device memory. So
+  halod never unloads Whisper, LLM or VLM models while it runs. It restarts to free the chip:
+  on `halo unload <genai model>`, after `genai_idle_recycle_s` with every GenAI model idle,
+  after a failed GenAI load, or after a crashed model thread. Running requests finish, new ones
+  get 503 meanwhile, then halod exits with 75 and systemd starts a fresh one with nothing loaded
+  (`halo unload` to answering again: ~3.5 s). Vision nets load and unload normally.
+- **Nothing else may use the Hailo's GenAI while halod runs**, not even with the same VDevice
+  group: two GenAI processes can freeze the chip. Stop halod (`systemctl --user stop halod`)
+  before running other GenAI programs or the device tests.
+- If the device does not open at start (e.g. right after a wedged chip), halod retries for
+  ~5 min and answers 503 with the reason meanwhile, instead of crash-looping.
+- Host RAM: halod idles at ~20 MB and takes ~45–65 MB with models loaded; a load peaks at
+  ~0.4 GB, which the RAM guard reserves.
+- The dashboard's Hailo memory figure (`Hailo ~3.4/8 GB`) is an estimate from the loaded
+  models' HEF sizes, not a reading.
+
+## Development
+
+```sh
+cargo test --workspace            # everything, on the fake backend; no Hailo needed
+cargo fmt --check && cargo clippy --workspace --all-targets
+cargo run -p halod -- --fake --listen 127.0.0.1:8840     # a server to point the client at
+```
+
+Contract tests run real clients against `halod --fake` on a random port; they need
+[uv](https://docs.astral.sh/uv/):
+
+```sh
+tests/contract/run.sh                         # anthropic and openai SDKs, flm-transcribe
+tests/contract/run.sh anthropic openai        # some suites only
+FLM_TRANSCRIBE_DIR=<flm-transcribe checkout> tests/contract/run.sh flm   # needs ffmpeg; skipped otherwise
+```
+
+Against a real halod, with timings (checks shapes, not words):
+
+```sh
+HALO_URL=http://<hailo-host>:8840 HALO_TOKEN=… uv run --no-project --with anthropic --with openai \
+    python tests/contract/real_chip.py [image.jpg]
+```
+
+Device tests run on the Hailo host with halod stopped, and are `#[ignore]`d unless asked for.
+A process can open one LLM/VLM in its lifetime, so run GenAI tests one at a time:
+
+```sh
+HALO_DEVICE=1 cargo test -p halo-hailo --features hailo --test genai_device -- --ignored --exact <test>
+HALO_DEVICE=1 cargo test --release -p halo-vision --features hailo --test device -- --ignored --nocapture
+```
+
+HEFs default to `$HOME/hailo/models` (`HALO_MODELS` for the vision tests; `HALO_WHISPER_HEF`,
+`HALO_LLM_HEF`, `HALO_VLM_HEF` for GenAI). The Whisper tests need speech as raw f32le 16 kHz
+mono in `HALO_TEST_AUDIO` (at least 30 s; `HALO_TEST_AUDIO_LONG` for the concurrent test) and
+are skipped without it; MODELS.md points at a public-domain recording that fits.
+`HALO_PRINT_TRANSCRIPT=1` prints the recognized text.
+
+## TUI design rules
+
+The client follows a small set of rules for terminal tools:
+
+- **Colors** come from the terminal's own palette, one meaning each: accent (palette slot 16,
+  `HALO_ACCENT`) for the tool itself and live activity, blue for in-progress text, green for
+  done, red for errors, yellow when a different action is needed, bright white for secondary
+  text, dark gray for empty bar tracks.
+- **No borders, no emoji.** Structure comes from spacing and a few glyphs: `● ❯ ▶ ✓ ✗ · …`.
+  Bars are `━` on a `╺` track.
+- **Progress rows** are `mark label | bar | stats`, packed left, labels aligned. A bar only fills
+  with real progress; without a total it stays an empty track and the stats say what is
+  happening (`?% · loading model · --:--`).
+- **Narrow terminals** drop the least important parts first (the header loses the running
+  request, then the counts, then the temperature); nothing is ever wider than the terminal.
+- **Key hints** are always on screen, in the last rows; a toast replaces the first hint row for
+  5 s and nothing above it moves.
+- **Every frame** is drawn in one synchronized update; the dashboard never flickers.
+- **One-shot commands** end with a `✓` or `✗` line (an error is a single `✗` line), with
+  `--json` for machines and `-q` for scripts.
+- Render tests check every view at 60×20, 80×24 and 120×40.

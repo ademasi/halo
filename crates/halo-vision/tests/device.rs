@@ -1,0 +1,203 @@
+//! On-device checks for the vision pipeline, on the Hailo host:
+//! `HALO_DEVICE=1 cargo test --release -p halo-vision --features hailo --test device -- --ignored --nocapture`
+//! HEFs come from `$HALO_MODELS` (default `~/hailo/models`). Prints per-model latency.
+#![cfg(feature = "hailo")]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use halo_hailo::{Device, Net};
+use halo_proto::{ClassifyResponse, DetectResponse, EmbedResponse, Face, FacesResponse, VisionTask};
+use halo_vision::{align_face, decode_image, run};
+use image::RgbImage;
+
+const RUNS: u32 = 20;
+
+fn device() -> Option<Arc<dyn Device>> {
+    std::env::var_os("HALO_DEVICE")?;
+    Some(halo_hailo::open_hailo().expect("open the Hailo device"))
+}
+
+fn open(dev: &Arc<dyn Device>, model: &str) -> Box<dyn Net> {
+    let dir = std::env::var("HALO_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| Path::new(&std::env::var("HOME").unwrap()).join("hailo/models"));
+    dev.open_net(&dir.join(format!("{model}.hef"))).expect(model)
+}
+
+fn image(name: &str) -> RgbImage {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
+    decode_image(&std::fs::read(&path).unwrap()).unwrap()
+}
+
+/// Run `task` once to warm up, then [`RUNS`] times; print the mean device
+/// time (`ms` in the response) and the mean wall time of the whole call.
+fn bench<T: serde::de::DeserializeOwned>(net: &mut dyn Net, task: VisionTask, model: &str, img: &RgbImage) -> T {
+    let first = run(net, task, model, img, None, None).unwrap();
+    let (mut device_ms, t0) = (0.0, Instant::now());
+    for _ in 0..RUNS {
+        let v = run(net, task, model, img, None, None).unwrap();
+        device_ms += v["ms"].as_f64().unwrap();
+    }
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(RUNS);
+    let (w, h) = img.dimensions();
+    println!(
+        "latency {model:<22} {}x{} device {:.2} ms, end to end {:.2} ms",
+        w,
+        h,
+        device_ms / f64::from(RUNS),
+        wall_ms
+    );
+    serde_json::from_value(first).unwrap()
+}
+
+fn count(d: &DetectResponse, label: &str) -> usize {
+    d.detections.iter().filter(|x| x.label == label).count()
+}
+
+#[test]
+#[ignore = "needs the Hailo device (HALO_DEVICE=1)"]
+fn detect_finds_the_obvious_objects() {
+    let Some(dev) = device() else { return };
+    for model in ["yolov8n", "yolov11s"] {
+        let mut net = open(&dev, model);
+        let two: DetectResponse = bench(net.as_mut(), VisionTask::Detect, model, &image("obama_biden.jpg"));
+        println!("{model} obama_biden: {:?}", two.detections);
+        assert_eq!(count(&two, "person"), 2, "{model}");
+        assert!(count(&two, "tie") >= 1, "{model}");
+        for d in &two.detections {
+            let [x1, y1, x2, y2] = d.bbox;
+            assert!(
+                0.0 <= x1 && x1 < x2 && x2 <= 512.0 && 0.0 <= y1 && y1 < y2 && y2 <= 512.0,
+                "{d:?}"
+            );
+        }
+        // Obama stands left of Biden.
+        let people: Vec<_> = two.detections.iter().filter(|d| d.label == "person").collect();
+        let (left, right) = (
+            people[0].bbox[0].min(people[1].bbox[0]),
+            people[0].bbox[0].max(people[1].bbox[0]),
+        );
+        assert!(left < 200.0 && right > 200.0, "{people:?}");
+
+        let dog: DetectResponse = serde_json::from_value(
+            run(
+                net.as_mut(),
+                VisionTask::Detect,
+                model,
+                &image("beagle.jpg"),
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dog.detections[0].label, "dog", "{model} {:?}", dog.detections);
+
+        let bus: DetectResponse = serde_json::from_value(
+            run(net.as_mut(), VisionTask::Detect, model, &image("bus.jpg"), None, None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bus.detections[0].label, "bus", "{model} {:?}", bus.detections);
+        let [x1, _, x2, _] = bus.detections[0].bbox;
+        assert!(x1 > 150.0 && x2 > 560.0, "bus is on the right: {:?}", bus.detections[0]);
+    }
+}
+
+fn faces(net: &mut dyn Net, name: &str) -> Vec<Face> {
+    let r: FacesResponse =
+        serde_json::from_value(run(net, VisionTask::Faces, "scrfd_10g", &image(name), None, None).unwrap()).unwrap();
+    println!("scrfd {name}: {:?}", r.faces);
+    r.faces
+}
+
+fn embed(net: &mut dyn Net, img: &RgbImage, face: &Face) -> Vec<f32> {
+    let crop = align_face(img, &face.landmarks);
+    let r: EmbedResponse =
+        serde_json::from_value(run(net, VisionTask::Embed, "arcface", &crop, None, None).unwrap()).unwrap();
+    r.embedding
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[test]
+#[ignore = "needs the Hailo device (HALO_DEVICE=1)"]
+fn faces_and_embeddings_tell_people_apart() {
+    let Some(dev) = device() else { return };
+    let mut scrfd = open(&dev, "scrfd_10g");
+    let two_img = image("obama_biden.jpg");
+    let _: FacesResponse = bench(scrfd.as_mut(), VisionTask::Faces, "scrfd_10g", &two_img);
+
+    let mut two = faces(scrfd.as_mut(), "obama_biden.jpg");
+    assert_eq!(two.len(), 2);
+    two.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+    for f in &two {
+        let [x1, y1, x2, y2] = f.bbox;
+        assert!(f.score > 0.6 && x2 - x1 > 20.0 && y2 - y1 > 20.0, "{f:?}");
+        // Eyes above the mouth, everything inside the box (with some slack).
+        assert!(
+            f.landmarks[0][1] < f.landmarks[3][1] && f.landmarks[1][1] < f.landmarks[4][1],
+            "{f:?}"
+        );
+        for [x, y] in f.landmarks {
+            assert!(x > x1 - 5.0 && x < x2 + 5.0 && y > y1 - 5.0 && y < y2 + 5.0, "{f:?}");
+        }
+    }
+    let obama = faces(scrfd.as_mut(), "obama.jpg");
+    let biden = faces(scrfd.as_mut(), "biden.jpg");
+    assert_eq!((obama.len(), biden.len()), (1, 1));
+
+    let mut arc = open(&dev, "arcface_mobilefacenet");
+    let crop = align_face(&two_img, &two[0].landmarks);
+    let _: EmbedResponse = bench(arc.as_mut(), VisionTask::Embed, "arcface_mobilefacenet", &crop);
+    let e_obama_two = embed(arc.as_mut(), &two_img, &two[0]);
+    let e_biden_two = embed(arc.as_mut(), &two_img, &two[1]);
+    let e_obama = embed(arc.as_mut(), &image("obama.jpg"), &obama[0]);
+    let e_biden = embed(arc.as_mut(), &image("biden.jpg"), &biden[0]);
+    for e in [&e_obama_two, &e_biden_two, &e_obama, &e_biden] {
+        assert_eq!(e.len(), 512);
+        assert!((cosine(e, e) - 1.0).abs() < 1e-3);
+    }
+    let same_o = cosine(&e_obama, &e_obama_two);
+    let same_b = cosine(&e_biden, &e_biden_two);
+    let diff = [
+        cosine(&e_obama, &e_biden_two),
+        cosine(&e_biden, &e_obama_two),
+        cosine(&e_obama, &e_biden),
+    ];
+    println!("cosine: same obama {same_o:.3}, same biden {same_b:.3}, different {diff:.3?}");
+    for d in diff {
+        assert!(same_o > d && same_b > d);
+    }
+}
+
+#[test]
+#[ignore = "needs the Hailo device (HALO_DEVICE=1)"]
+fn classify_top1_is_sensible() {
+    let Some(dev) = device() else { return };
+    let mut net = open(&dev, "resnet_v1_18");
+    let dog: ClassifyResponse = bench(net.as_mut(), VisionTask::Classify, "resnet_v1_18", &image("beagle.jpg"));
+    println!("resnet beagle: {:?}", dog.top);
+    assert_eq!(dog.top[0].label, "beagle");
+    assert!(dog.top.windows(2).all(|w| w[0].score >= w[1].score));
+
+    let bus: ClassifyResponse = serde_json::from_value(
+        run(
+            net.as_mut(),
+            VisionTask::Classify,
+            "resnet_v1_18",
+            &image("bus.jpg"),
+            None,
+            Some(3),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    println!("resnet bus: {:?}", bus.top);
+    assert_eq!(bus.top.len(), 3);
+    let buses = ["school bus", "minibus", "trolleybus", "passenger car", "streetcar"];
+    assert!(buses.contains(&bus.top[0].label.as_str()), "{:?}", bus.top);
+}

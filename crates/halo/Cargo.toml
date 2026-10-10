@@ -1,0 +1,31 @@
+[package]
+name = "halo"
+description = "Console client for halod: live dashboard and one-shot commands"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+halo-proto.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+futures.workspace = true
+dirs.workspace = true
+base64.workspace = true
+hound.workspace = true
+unicode-width = "0.2.2"
+# Only for the local UTC offset of displayed clock times.
+time = { version = "0.3.55", features = ["local-offset"] }
+
+[dev-dependencies]
+halod.workspace = true
+axum.workspace = true
+image.workspace = true
+tempfile = "3.27.0"

@@ -1,0 +1,8 @@
+Test images, downscaled and re-encoded (JPEG q82). All from Wikimedia Commons.
+
+obama_biden.jpg  "Barack Obama and Joe Biden in the Oval Office - 2015.jpg"
+                 Official White House photo, public domain (work of the US federal government)
+obama.jpg        "President Barack Obama.jpg" (official portrait, Pete Souza), public domain
+biden.jpg        "Joe Biden presidential portrait.jpg" (official portrait, Adam Schultz), public domain
+beagle.jpg       "Beagle-dog.jpg", CC0
+bus.jpg          "Henan Provincial Museum and Sias school bus.jpg", CC0

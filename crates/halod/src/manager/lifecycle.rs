@@ -1,0 +1,362 @@
+//! Loading, unloading, the RAM guard, the one-LLM rule, idle unload of
+//! vision nets and pinned models.
+
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+use halo_hailo::Error;
+use halo_proto::{ModelState, RequestState, now_ms};
+use tokio::sync::{oneshot, watch};
+use tracing::{info, warn};
+
+use super::queue::Queue;
+use super::worker::{self, Work};
+use super::{Inner, MAX_QUEUED, MAX_RETRY_DELAY, ManagerError, Worker};
+
+impl Inner {
+    /// Load `model` if needed and append `work` to its queue.
+    pub(super) async fn enqueue(self: &Arc<Self>, model: &str, work: Work) -> Result<(), ManagerError> {
+        let lock = self.lock_of(model)?;
+        let _guard = lock.lock().await;
+        if let Err(e) = self.load_locked(model).await {
+            self.finish_record(&work.id, RequestState::Failed, Some(e.to_string()), |_| {});
+            return Err(e);
+        }
+        if work.abort.load(std::sync::atomic::Ordering::Relaxed) || work.tx.is_closed() {
+            self.cancel_queued(model, work);
+            return Ok(());
+        }
+        let queued = self.queue_of(model).map_or(0, |q| q.len());
+        if queued >= MAX_QUEUED {
+            let e = ManagerError::QueueFull {
+                model: model.into(),
+                queued,
+            };
+            self.finish_record(&work.id, RequestState::Failed, Some(e.to_string()), |_| {});
+            return Err(e);
+        }
+        let pushed = match self.queue_of(model) {
+            Some(q) => q.push(work),
+            None => Err(Box::new(work)),
+        };
+        if let Err(work) = pushed {
+            let e = ManagerError::from(Error::Runtime(format!("model {model} is not running")));
+            self.finish_record(&work.id, RequestState::Failed, Some(e.to_string()), |_| {});
+            return Err(e);
+        }
+        self.emit_model(model);
+        Ok(())
+    }
+
+    pub(super) async fn load(self: &Arc<Self>, id: &str) -> Result<(), ManagerError> {
+        let lock = self.lock_of(id)?;
+        let _guard = lock.lock().await;
+        self.load_locked(id).await
+    }
+
+    /// Unload a vision net; for a loaded ASR/LLM/VLM decide to restart
+    /// instead and return why (see `recycle`).
+    pub(super) async fn unload(self: &Arc<Self>, id: &str) -> Result<Option<String>, ManagerError> {
+        let (kind, loaded) = self
+            .with_slot(id, |s| {
+                (s.spec.kind, s.worker.is_some() || s.state == ModelState::Loading)
+            })
+            .ok_or_else(|| ManagerError::UnknownModel(id.into()))?;
+        if kind.is_genai() {
+            if !loaded {
+                return Ok(None);
+            }
+            let why = format!("unload {id}");
+            self.request_recycle(why.clone());
+            return Ok(Some(why));
+        }
+        self.close(id).await;
+        Ok(None)
+    }
+
+    /// Close a model in this process, after its queued jobs: vision nets,
+    /// and every model when halod exits.
+    pub(super) async fn close(self: &Arc<Self>, id: &str) {
+        let Ok(lock) = self.lock_of(id) else { return };
+        let _guard = lock.lock().await;
+        self.unload_locked(id).await;
+    }
+
+    /// Refuse loads while halod is about to restart or the device is stuck.
+    fn check_open(&self) -> Result<(), ManagerError> {
+        if let Some(why) = self.restarting() {
+            return Err(ManagerError::Restarting(why));
+        }
+        match self.health.error() {
+            Some(msg) => Err(ManagerError::DeviceUnavailable(msg)),
+            None => Ok(()),
+        }
+    }
+
+    /// The caller holds the model's lock.
+    async fn load_locked(self: &Arc<Self>, id: &str) -> Result<(), ManagerError> {
+        let (kind, hef, host_mb, loaded) = self
+            .with_slot(id, |s| (s.spec.kind, s.hef.clone(), s.host_mb, s.worker.is_some()))
+            .ok_or_else(|| ManagerError::UnknownModel(id.into()))?;
+        if loaded {
+            return Ok(());
+        }
+        self.check_present(id)?;
+        self.check_open()?;
+        let _gate = self.load_gate.lock().await;
+        self.check_open()?;
+        if kind.is_generative() {
+            self.check_llm_slot(id)?;
+        }
+        self.make_room(id, host_mb).await?;
+
+        self.set_state(id, ModelState::Loading);
+        let t0 = Instant::now();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (exit_tx, exit_rx) = watch::channel(());
+        let queue = Arc::new(Queue::default());
+        let thread = worker::Thread {
+            inner: Arc::downgrade(self),
+            device: self.device.clone(),
+            model: id.into(),
+            kind,
+            hef,
+            ready: ready_tx,
+            queue: queue.clone(),
+            exited: exit_tx,
+        };
+        let spawned = std::thread::Builder::new()
+            .name(format!("m:{id}"))
+            .spawn(move || thread.run());
+        let result = match spawned {
+            Ok(_) => ready_rx
+                .await
+                .unwrap_or_else(|_| Err(Error::Runtime("model thread panicked".into()))),
+            Err(e) => Err(Error::Runtime(format!("cannot spawn model thread: {e}"))),
+        };
+        match result {
+            Ok(opened) => {
+                self.with_slot(id, |s| {
+                    s.worker = Some(Worker { queue, exited: exit_rx });
+                    s.frame_shape = opened.frame_shape;
+                    s.max_context = opened.max_context;
+                    s.loaded_since = Some(now_ms());
+                    s.last_used = Some(now_ms());
+                    s.state = ModelState::Ready;
+                    s.device_mb = super::device_mb_estimate(&s.spec, &s.hef);
+                });
+                self.emit_model(id);
+                info!("loaded {id} in {:.1} s", t0.elapsed().as_secs_f32());
+                Ok(())
+            }
+            Err(e) => {
+                warn!("loading {id} failed: {e}");
+                self.set_state(id, ModelState::Error { msg: e.to_string() });
+                // A failed GenAI load can leave the chip degraded until the
+                // process exits; the next try belongs to a fresh halod.
+                if kind.is_genai() && matches!(e, Error::Runtime(_)) {
+                    let why = format!("loading {id} failed: {e}");
+                    self.request_recycle(why.clone());
+                    return Err(ManagerError::Restarting(why));
+                }
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Fails with `Absent` unless the HEF is on disk; keeps the state in sync
+    /// with files that appeared or vanished since start.
+    fn check_present(&self, id: &str) -> Result<(), ManagerError> {
+        let (state, hef) = self
+            .with_slot(id, |s| (s.state.clone(), s.hef.clone()))
+            .ok_or_else(|| ManagerError::UnknownModel(id.into()))?;
+        if matches!(state, ModelState::Downloading { .. }) {
+            return Err(ManagerError::Absent(id.into()));
+        }
+        let present = if self.opts.assume_present {
+            state != ModelState::Absent
+        } else {
+            hef.exists()
+        };
+        match (present, state == ModelState::Absent) {
+            (true, true) => self.set_state(id, ModelState::Unloaded),
+            (false, false) => self.set_state(id, ModelState::Absent),
+            _ => {}
+        }
+        if present {
+            Ok(())
+        } else {
+            Err(ManagerError::Absent(id.into()))
+        }
+    }
+
+    /// RAM guard: unload idle models, least recently used first, until
+    /// loading `need_mb` leaves `min_free_mb`; refuse if that is not enough.
+    async fn make_room(self: &Arc<Self>, id: &str, need_mb: u64) -> Result<(), ManagerError> {
+        if !self.opts.ram_guard {
+            return Ok(());
+        }
+        let min_free_mb = self.cfg.min_free_mb;
+        let mut tried = Vec::new();
+        loop {
+            let (available_mb, _) = (self.opts.meminfo)();
+            if available_mb >= need_mb + min_free_mb {
+                return Ok(());
+            }
+            // Only vision nets: closing a GenAI model frees nothing.
+            let victim = self
+                .slots
+                .lock()
+                .iter()
+                .filter(|s| s.is_idle() && s.spec.kind.is_vision_net())
+                .filter(|s| s.spec.id != id && !tried.contains(&s.spec.id))
+                .min_by_key(|s| s.last_used.unwrap_or(0))
+                .map(|s| s.spec.id.clone());
+            let Some(victim) = victim else {
+                let e = ManagerError::OutOfMemory {
+                    model: id.into(),
+                    need_mb,
+                    available_mb,
+                    min_free_mb,
+                };
+                warn!("{e}");
+                return Err(e);
+            };
+            info!("unloading idle {victim} to make room for {id} ({available_mb} MB available, {need_mb} MB needed)");
+            self.unload_if_idle(&victim).await;
+            tried.push(victim);
+        }
+    }
+
+    /// The device holds one LLM/VLM, and one cannot follow another in the
+    /// same process: refuse `id` while another one is loaded. The caller
+    /// holds the load gate, so no other load is under way.
+    fn check_llm_slot(&self, id: &str) -> Result<(), ManagerError> {
+        let holder = self
+            .slots
+            .lock()
+            .iter()
+            .find(|s| s.spec.id != id && s.spec.kind.is_generative() && s.worker.is_some())
+            .map(|s| s.spec.id.clone());
+        match holder {
+            Some(holder) => Err(ManagerError::LlmSlotTaken {
+                model: id.into(),
+                holder,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Unload `id` if it is still idle and nobody else is loading/unloading
+    /// or queueing on it. True if it was unloaded.
+    async fn unload_if_idle(&self, id: &str) -> bool {
+        let Ok(lock) = self.lock_of(id) else {
+            return false;
+        };
+        let Ok(_guard) = lock.try_lock() else {
+            return false;
+        };
+        if !self.with_slot(id, |s| s.is_idle()).unwrap_or(false) {
+            return false;
+        }
+        self.unload_locked(id).await;
+        true
+    }
+
+    /// Close the queue, let the thread finish what is queued, wait for it to
+    /// release the model. The caller holds the model's lock.
+    async fn unload_locked(&self, id: &str) {
+        let worker = self
+            .with_slot(id, |s| s.worker.as_ref().map(|w| (w.queue.clone(), w.exited.clone())))
+            .flatten();
+        let Some((queue, mut exited)) = worker else {
+            return;
+        };
+        self.set_state(id, ModelState::Unloading);
+        queue.close();
+        // Err once the thread dropped its sender, i.e. has exited.
+        let _ = exited.changed().await;
+        self.with_slot(id, |s| {
+            s.worker = None;
+            s.loaded_since = None;
+            s.frame_shape = None;
+            s.max_context = None;
+            s.state = ModelState::Unloaded;
+        });
+        self.emit_model(id);
+        info!("unloaded {id}");
+    }
+
+    /// Periodic housekeeping: drop queued jobs whose client went away,
+    /// unload vision nets idle for `vision_idle_unload_s`, and restart once
+    /// the GenAI models have been idle long enough.
+    pub(super) fn sweep(self: &Arc<Self>) {
+        let queues: Vec<_> = self
+            .slots
+            .lock()
+            .iter()
+            .filter_map(|s| s.worker.as_ref().map(|w| (s.spec.id.clone(), w.queue.clone())))
+            .collect();
+        for (model, queue) in queues {
+            for work in queue.take_abandoned() {
+                self.cancel_queued(&model, work);
+            }
+        }
+
+        self.check_idle_recycle();
+        let Some(idle) = self.cfg.vision_idle_unload() else {
+            return;
+        };
+        let now = now_ms();
+        let expired: Vec<String> = self
+            .slots
+            .lock()
+            .iter()
+            .filter(|s| s.is_idle() && s.spec.kind.is_vision_net())
+            .filter(|s| now.saturating_sub(s.last_used.unwrap_or(0)) >= idle.as_millis() as u64)
+            .map(|s| s.spec.id.clone())
+            .collect();
+        for id in expired {
+            let inner = self.clone();
+            tokio::spawn(async move {
+                if inner.unload_if_idle(&id).await {
+                    info!("{id} was idle, unloaded it");
+                }
+            });
+        }
+    }
+}
+
+/// Load a pinned model, retrying with backoff while the device is busy, the
+/// host is short of memory or the runtime fails; gives up on errors a retry
+/// cannot fix (missing or bad HEF).
+pub(super) async fn load_pinned(inner: Weak<Inner>, id: String) {
+    let mut delay = match inner.upgrade() {
+        Some(i) => i.opts.retry_delay,
+        None => return,
+    };
+    loop {
+        let Some(strong) = inner.upgrade() else { return };
+        let err = match strong.load(&id).await {
+            Ok(()) => return,
+            Err(e) => e,
+        };
+        drop(strong);
+        let retry = matches!(
+            err,
+            ManagerError::OutOfMemory { .. }
+                | ManagerError::DeviceUnavailable(_)
+                | ManagerError::Backend(Error::DeviceBusy | Error::Runtime(_))
+        );
+        if !retry {
+            warn!("pinned model {id} not loaded: {err}");
+            return;
+        }
+        warn!(
+            "pinned model {id} not loaded ({err}), retrying in {} s",
+            delay.as_secs_f32()
+        );
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RETRY_DELAY);
+    }
+}

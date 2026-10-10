@@ -1,0 +1,11 @@
+[package]
+name = "halo-proto"
+description = "Wire types shared by halod and the halo client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

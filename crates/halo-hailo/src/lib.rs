@@ -1,0 +1,228 @@
+//! The contract between `halod` and the accelerator.
+//!
+//! Hailo objects are blocking and not `Sync`: the model manager gives every
+//! loaded model its own OS thread and only ever touches it from there. That is
+//! why the model traits are `Send` but not `Sync`.
+
+use std::ops::ControlFlow;
+use std::path::Path;
+use std::sync::Arc;
+
+pub mod fake;
+#[cfg(feature = "hailo")]
+mod hailo;
+
+pub use halo_proto::Segment;
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum Error {
+    /// Another process holds the chip with a different VDevice group id.
+    #[error("hailo device busy (another process holds it with a different group id)")]
+    DeviceBusy,
+    #[error("bad HEF: {0}")]
+    Hef(String),
+    #[error("hailo runtime error: {0}")]
+    Runtime(String),
+    /// A sink returned `ControlFlow::Break`, or the request was aborted.
+    #[error("aborted")]
+    Aborted,
+    #[error("prompt is {need} tokens but the model context is {max} tokens")]
+    ContextOverflow { need: u32, max: u32 },
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceInfo {
+    /// e.g. "HAILO10H".
+    pub arch: String,
+    pub fw_version: String,
+}
+
+/// The accelerator. One per process; shared by every model thread.
+pub trait Device: Send + Sync {
+    fn info(&self) -> DeviceInfo;
+    fn temperature_c(&self) -> Option<f32>;
+    fn open_asr(&self, hef: &Path) -> Result<Box<dyn Asr>>;
+    fn open_llm(&self, hef: &Path) -> Result<Box<dyn Llm>>;
+    fn open_vlm(&self, hef: &Path) -> Result<Box<dyn Vlm>>;
+    /// Classic vision net (InferModel API).
+    fn open_net(&self, hef: &Path) -> Result<Box<dyn Net>>;
+
+    /// Host RAM a loaded model is expected to take, in MB, when the catalog
+    /// does not say. Default: HEF size + 100 MB.
+    fn host_mb_estimate(&self, hef: &Path) -> u64 {
+        let bytes = std::fs::metadata(hef).map(|m| m.len()).unwrap_or(0);
+        bytes / (1024 * 1024) + 100
+    }
+
+    /// True once the runtime has lost its connection to the device. It does
+    /// not come back: only a new process can use the device again.
+    fn lost(&self) -> bool {
+        false
+    }
+
+    /// The accelerator's own memory in MB, if known.
+    fn memory_mb(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AsrOptions {
+    /// ISO-639-1 code; None = auto-detect.
+    pub language: Option<String>,
+    /// Translate to English instead of transcribing.
+    pub translate: bool,
+}
+
+/// What an [`Asr`] reports while it works.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AsrEvent<'a> {
+    /// A finished segment, timestamps relative to the start of `pcm16k`.
+    Segment(&'a Segment),
+    /// Fraction of `pcm16k` processed, 0..=1, non-decreasing.
+    Progress(f32),
+}
+
+pub trait Asr: Send {
+    /// Transcribe 16 kHz mono f32 audio of any length. The backend chunks it
+    /// itself and reports every segment and its progress through `sink` as it
+    /// goes; returning `ControlFlow::Break` from the sink stops at the next
+    /// chunk boundary with `Err(Error::Aborted)`. On success returns all
+    /// segments (the same ones the sink saw).
+    fn transcribe(
+        &mut self,
+        pcm16k: &[f32],
+        o: &AsrOptions,
+        sink: &mut dyn FnMut(AsrEvent) -> ControlFlow<()>,
+    ) -> Result<Vec<Segment>>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenParams {
+    pub max_tokens: u32,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub seed: Option<u32>,
+    pub stop: Vec<String>,
+}
+
+impl Default for GenParams {
+    fn default() -> Self {
+        Self {
+            max_tokens: 512,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            seed: None,
+            stop: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finish {
+    /// End of turn or a stop sequence.
+    Stop,
+    /// Hit `max_tokens`.
+    Length,
+    /// The sink returned `Break`.
+    Aborted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenStats {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub finish: Finish,
+}
+
+/// Text generation. Requests are stateless: the backend clears the context
+/// before each one.
+///
+/// `messages`: one OpenAI-style JSON object per message
+/// (`{"role":"user","content":"…"}`, content a string or a list of `text`
+/// parts). `tools`: one JSON function schema per tool. The model's raw text is
+/// streamed to `sink`; tool calls arrive as text (Qwen:
+/// `<tool_call>{json}</tool_call>`) and are parsed by `halod`.
+/// `ControlFlow::Break` from the sink aborts and returns `Finish::Aborted`.
+/// A prompt longer than the context fails with `Error::ContextOverflow`.
+/// A VLM takes tools too (the Hailo backend renders them into the system
+/// prompt, since its VLM API has no tools argument).
+pub trait Llm: Send {
+    fn generate(
+        &mut self,
+        messages: &[String],
+        tools: &[String],
+        p: &GenParams,
+        sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<GenStats>;
+    /// Prompt tokens of `messages` with `tools`, as `generate` would count them.
+    fn count_tokens(&mut self, messages: &[String], tools: &[String]) -> Result<u32>;
+    fn max_context(&self) -> u32;
+}
+
+/// An RGB frame, row-major, `rgb.len() == width * height * 3`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+/// Vision-language model. Frames must already be resized to
+/// [`Vlm::frame_shape`] by the caller.
+pub trait Vlm: Llm {
+    /// (height, width, channels).
+    fn frame_shape(&self) -> (u32, u32, u32);
+    fn generate_vision(
+        &mut self,
+        messages: &[String],
+        tools: &[String],
+        frames: &[Frame],
+        p: &GenParams,
+        sink: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<GenStats>;
+}
+
+/// A dequantized output tensor.
+///
+/// NMS outputs keep Hailo's `HAILO_NMS_BY_CLASS` float layout in `data`
+/// (per class: box count, then count × `[y_min, x_min, y_max, x_max, score]`,
+/// coordinates normalized to the net input) with
+/// `shape = [classes, max_boxes_per_class, 5]`. Other outputs are NHWC, e.g.
+/// `[h, w, c]` or `[1, n]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tensor {
+    pub name: String,
+    pub shape: Vec<u32>,
+    pub data: Vec<f32>,
+}
+
+pub trait Net: Send {
+    /// (height, width, channels).
+    fn input_shape(&self) -> (u32, u32, u32);
+    /// `frame` must match `input_shape`.
+    fn infer(&mut self, frame: &Frame) -> Result<Vec<Tensor>>;
+}
+
+/// The real device (VDevice with group id "SHARED", scheduler on).
+#[cfg(feature = "hailo")]
+pub fn open_hailo() -> Result<Arc<dyn Device>> {
+    hailo::open()
+}
+
+/// libhailort version, e.g. "5.4.0". Does not touch the device.
+#[cfg(feature = "hailo")]
+pub fn hailort_version() -> Result<String> {
+    hailo::library_version()
+}
+
+/// The fake device used by tests and `halod --fake`.
+pub fn open_fake() -> Arc<dyn Device> {
+    Arc::new(fake::FakeDevice)
+}

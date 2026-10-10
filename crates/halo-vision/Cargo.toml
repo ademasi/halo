@@ -1,0 +1,23 @@
+[package]
+name = "halo-vision"
+description = "Pure-Rust image pre/post-processing for the halo vision endpoints"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+halo-proto.workspace = true
+halo-hailo.workspace = true
+image.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+
+[features]
+default = []
+# On-device tests (tests/device.rs) on the Hailo host.
+hailo = ["halo-hailo/hailo"]

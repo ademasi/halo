@@ -1,0 +1,46 @@
+# halod as a systemd *user* unit on the Hailo host. Install:
+#   install -Dm644 deploy/halod.service ~/.config/systemd/user/halod.service
+#   systemctl --user daemon-reload && systemctl --user enable --now halod
+#   loginctl enable-linger "$USER"    # run without a login session
+# Logs: journalctl --user -u halod -f
+#
+# The device node (/dev/h1x-0) must be accessible to the user, e.g. root:video
+# 0660 from a udev rule with the user in group video. A user manager started
+# before the user joined video does not pass the group on: install halod
+# setgid video (see README). halod opens the device with VDevice group id
+# "SHARED".
+[Unit]
+Description=halo inference server (Hailo-10H)
+# Never give up: a halod that cannot open the device keeps retrying for
+# ~5 min (answering 503 meanwhile) before it exits, so this never spins.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/halod --config %h/.config/halod/config.json
+Environment=RUST_LOG=info
+# halod never unloads an ASR/LLM/VLM in-process (on the 10H the next GenAI
+# load would fail): to free the chip (`halo unload`, 10 min idle, a failed
+# load) it exits with 75 and a fresh halod starts with nothing loaded. 75 is
+# a clean exit that always restarts. Any other failure (e.g. the device
+# connection lost) restarts too.
+SuccessExitStatus=75
+RestartForceExitStatus=75
+Restart=on-failure
+RestartSec=1
+# halod gives SSE clients 5 s after SIGTERM, then model threads close.
+TimeoutStopSec=20
+Nice=5
+NoNewPrivileges=yes
+
+# halod idles at ~80 MB with Whisper-Small and Qwen3-VL-2B loaded (their
+# weights live on the 10H); a model load peaks ~0.4-0.5 GB and a long
+# transcription holds its audio (~230 MB per hour as f32). halod's RAM guard
+# (min_free_mb) refuses loads first; these limits are the backstop so that on
+# a host running other services the kernel kills halod, not them. Adjust to
+# the host.
+MemoryHigh=2G
+MemoryMax=2560M
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=default.target
