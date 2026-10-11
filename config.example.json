@@ -56,18 +56,18 @@
       ]
     },
     {
-      "id": "yolov8n",
-      "kind": "detect",
-      "hef": "yolov8n.hef",
-      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/yolov8n.hef",
-      "host_mb": 107
-    },
-    {
       "id": "yolov11s",
       "kind": "detect",
       "hef": "yolov11s.hef",
       "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/yolov11s.hef",
       "host_mb": 116
+    },
+    {
+      "id": "yolov8n",
+      "kind": "detect",
+      "hef": "yolov8n.hef",
+      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/yolov8n.hef",
+      "host_mb": 107
     },
     {
       "id": "scrfd_10g",

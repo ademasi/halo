@@ -123,8 +123,8 @@ fn seed_catalog() -> Vec<ModelSpec> {
         ("qwen3-1.7b", Llm, "Qwen3-1.7B-Instruct", STREAMED_HEF_MB),
     ];
     let zoo = [
-        ("yolov8n", Detect, 107),
         ("yolov11s", Detect, 116),
+        ("yolov8n", Detect, 107),
         ("scrfd_10g", Face, 105),
         ("arcface_mobilefacenet", Embed, 103),
     ];
@@ -269,8 +269,8 @@ mod tests {
                 "whisper-tiny",
                 "qwen3-vl-2b",
                 "qwen3-1.7b",
-                "yolov8n",
                 "yolov11s",
+                "yolov8n",
                 "scrfd_10g",
                 "arcface_mobilefacenet",
             ]

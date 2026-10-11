@@ -285,7 +285,7 @@ mod tests {
         let (s, v) = post_json("/halo/vision/detect", json!({ "image": b64 })).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         let r: DetectResponse = serde_json::from_value(v).unwrap();
-        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov8n", 1280, 720));
+        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov11s", 1280, 720));
         let labels: Vec<&str> = r.detections.iter().map(|d| d.label.as_str()).collect();
         assert_eq!(labels, ["person", "cat"]);
 
@@ -297,11 +297,11 @@ mod tests {
 
     #[tokio::test]
     async fn multipart_with_model_and_threshold() {
-        let fields = [("model", "yolov11s"), ("threshold", "0.7")];
+        let fields = [("model", "yolov8n"), ("threshold", "0.7")];
         let (s, v) = post_multipart("/halo/vision/detect", &png(64, 48), &fields).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         let r: DetectResponse = serde_json::from_value(v).unwrap();
-        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov11s", 64, 48));
+        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov8n", 64, 48));
         assert_eq!(r.detections.len(), 1);
 
         let (s, v) = post_multipart("/halo/vision/classify", &png(300, 200), &[("top_k", "3")]).await;
