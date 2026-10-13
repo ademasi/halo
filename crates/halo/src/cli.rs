@@ -71,6 +71,7 @@ pub enum Command {
     See {
         image: PathBuf,
         question: String,
+        /// VLM [default: the server's default_vlm]
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -79,21 +80,37 @@ pub enum Command {
     /// Detect objects in an image: label, score and box per object.
     Detect {
         image: PathBuf,
-        /// [default: the first detect model of the catalog]
+        /// Detect model [default: the first detect model of the catalog]
         #[arg(long)]
         model: Option<String>,
         /// Minimum score, 0–1.
         #[arg(long)]
         threshold: Option<f32>,
+        /// Also write the image with the boxes drawn on (label, score and a
+        /// stats line) to <stem>.detect.jpg next to it (.png unless JPEG).
+        #[arg(short, long)]
+        save: bool,
+        /// Where --save writes, implying it; the format follows the
+        /// extension (jpg, png, webp).
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
     },
     /// List models and their state.
-    Models,
+    Models {
+        /// One `id<TAB>kind` per line, for shell completion.
+        #[arg(long, hide = true)]
+        ids: bool,
+    },
     /// Download a model's HEF onto the server.
     Pull { id: String },
     /// Load a model onto the device.
     Load { id: String },
     /// Unload a model.
     Unload { id: String },
+    /// Print a shell completion script.
+    ///
+    /// fish: `halo completions fish > ~/.config/fish/completions/halo.fish`
+    Completions { shell: clap_complete::Shell },
 }
 
 #[cfg(test)]
@@ -111,11 +128,31 @@ mod tests {
                 if files.len() == 2 && lang.as_deref() == Some("fr")
         ));
         let cli = Cli::try_parse_from(["halo", "--json", "models"]).unwrap();
-        assert!(cli.json && matches!(cli.command, Some(Command::Models)));
+        assert!(cli.json && matches!(cli.command, Some(Command::Models { ids: false })));
         let cli = Cli::try_parse_from(["halo", "models", "-q", "--server", "h:1"]).unwrap();
         assert!(cli.quiet && cli.server.as_deref() == Some("h:1"));
         let cli = Cli::try_parse_from(["halo", "see", "cat.jpg", "what is it?"]).unwrap();
         assert!(matches!(cli.command, Some(Command::See { ref question, .. }) if question == "what is it?"));
+        let cli = Cli::try_parse_from(["halo", "detect", "cat.jpg", "-s"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Detect {
+                save: true,
+                output: None,
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["halo", "detect", "cat.jpg", "-o", "boxes.png"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Detect {
+                save: false,
+                output: Some(_),
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["halo", "completions", "fish"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Completions { .. })));
         assert!(Cli::try_parse_from(["halo"]).unwrap().command.is_none());
         assert!(Cli::try_parse_from(["halo", "transcribe"]).is_err());
     }

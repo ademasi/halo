@@ -237,7 +237,7 @@ async fn detect_table_and_json() {
     let img = dir.path().join("x.png");
     image::RgbImage::new(32, 16).save(&img).unwrap();
     let mut out = Out::capture(false);
-    commands::detect(&client, &img, Some("yolov11s".into()), Some(0.5), &mut out)
+    commands::detect(&client, &img, Some("yolov11s".into()), Some(0.5), None, &mut out)
         .await
         .unwrap();
     assert_eq!(
@@ -245,6 +245,31 @@ async fn detect_table_and_json() {
         "label  score     x1    y1    x2    y2\ncat     0.88      1     2    30    15\n"
     );
     assert_eq!(out.stderr_text(), "✓ 1 detection · yolov11s · 32×16 · 1.5 ms\n");
+
+    // --save: the same output plus the annotated copy, named on the ✓ line.
+    let dst = dir.path().join("x.detect.png");
+    let mut out = Out::capture(false);
+    commands::detect(&client, &img, Some("yolov11s".into()), None, Some(&dst), &mut out)
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stderr_text(),
+        format!("✓ 1 detection · yolov11s · 32×16 · 1.5 ms → {}\n", dst.display())
+    );
+    let saved = image::open(&dst).unwrap().to_rgb8();
+    assert_eq!(saved.width(), 32, "the stats strip only adds rows");
+    assert!(saved.height() > 16);
+    assert_ne!(saved.get_pixel(1, 10), &image::Rgb([0, 0, 0]), "the box's left edge");
+
+    // With --json, stdout stays pure JSON and the file is still written.
+    std::fs::remove_file(&dst).unwrap();
+    let mut out = Out::capture(true);
+    commands::detect(&client, &img, Some("yolov11s".into()), None, Some(&dst), &mut out)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&out.stdout_text()).unwrap();
+    assert_eq!(v["detections"][0]["label"], "cat");
+    assert!(dst.exists());
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
-//! `halo detect <image>`: a label/score/box table.
+//! `halo detect <image>`: a label/score/box table, and with `--save` the
+//! image with the boxes drawn on.
 
 use std::io::Write;
 use std::path::Path;
@@ -7,6 +8,7 @@ use anyhow::Context;
 use base64::Engine;
 use halo_proto::{DetectResponse, VisionRequest};
 
+use crate::annotate;
 use crate::api::Client;
 use crate::out::Out;
 
@@ -37,6 +39,7 @@ pub async fn detect<O: Write, E: Write>(
     image: &Path,
     model: Option<String>,
     threshold: Option<f32>,
+    save: Option<&Path>,
     out: &mut Out<O, E>,
 ) -> anyhow::Result<()> {
     let req = VisionRequest {
@@ -48,15 +51,22 @@ pub async fn detect<O: Write, E: Write>(
     let r = client.detect(&req).await?;
     if out.json {
         out.result(&serde_json::to_string_pretty(&r)?);
-        return Ok(());
+    } else {
+        for line in detect_table(&r) {
+            out.result(&line);
+        }
     }
-    for line in detect_table(&r) {
-        out.result(&line);
+    if let Some(dst) = save {
+        annotate::save(image, &r, dst)?;
+    }
+    if out.json {
+        return Ok(());
     }
     let n = r.detections.len();
     let s = if n == 1 { "" } else { "s" };
+    let saved = save.map(|p| format!(" → {}", p.display())).unwrap_or_default();
     out.ok(&format!(
-        "{n} detection{s} · {} · {}×{} · {:.1} ms",
+        "{n} detection{s} · {} · {}×{} · {:.1} ms{saved}",
         r.model, r.width, r.height, r.ms
     ));
     Ok(())

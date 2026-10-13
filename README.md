@@ -165,6 +165,7 @@ halo chat "Write a haiku about rain."   # streams the reply; --model, --image, -
 halo see photo.jpg "What is this?"      # image + question to the VLM; --model, --max-tokens
 halo transcribe meeting.ogg --lang fr   # ffmpeg → 16 kHz WAV → Whisper; writes meeting.txt + meeting.srt
 halo detect photo.jpg --model yolov11s  # label, score and box per object; --threshold
+halo detect photo.jpg -s                # also writes photo.detect.jpg: boxes, tags, stats strip
 halo models                             # catalog with each model's state
 halo pull qwen3-1.7b                    # download a HEF that is not on disk
 halo load yolov8n
@@ -175,6 +176,20 @@ Global flags: `--server`, `--token`, `--json` (machine-readable output), `-q`/`-
 results and failures). `transcribe` takes several files, never overwrites `.txt`/`.srt` without
 `--force`, and an interrupted file resumes where it stopped. `--model` defaults to the server's
 `default_asr` / `default_chat` (`default_vlm` with `--image`).
+
+`detect --save` (`-s`) writes a copy of the image with each box drawn in its class color, a
+`label score` tag on it, and a strip below the picture with the model, the detection count, the
+size and the inference time. It goes next to the input as `<stem>.detect.jpg` (`.png` unless the
+input is a JPEG); `-o PATH` picks another path, the format following its extension (jpg, png,
+webp). The boxes use the pixels as stored, like halod: EXIF orientation is not applied.
+
+Shell completion covers commands, flags and files; the fish script also asks halod for model ids
+when completing `load`/`unload`/`pull` and `--model` (filtered by kind):
+
+```sh
+halo completions fish > ~/.config/fish/completions/halo.fish
+halo completions bash > ~/.local/share/bash-completion/completions/halo   # or zsh, elvish, powershell
+```
 
 Dashboard keys:
 

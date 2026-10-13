@@ -1,10 +1,12 @@
 //! `halo`: console client for halod. The binary is a thin wrapper; the
 //! modules are public so tests can drive them.
 
+pub mod annotate;
 pub mod api;
 pub mod audio;
 pub mod cli;
 pub mod commands;
+pub mod completions;
 pub mod config;
 pub mod dashboard;
 pub mod fmt;
@@ -25,6 +27,10 @@ use out::Out;
 
 /// Run one invocation. Errors are printed by the caller as one `✗` line.
 pub async fn run<O: Write, E: Write>(cli: Cli, out: &mut Out<O, E>) -> anyhow::Result<()> {
+    if let Some(Command::Completions { shell }) = cli.command {
+        out.result_raw(&completions::script(shell));
+        return Ok(());
+    }
     let file = config::ClientConfig::load(&config::ClientConfig::path())?;
     let (server, token) = config::resolve(cli.server, cli.token, file);
     let client = api::Client::new(&server, token)?;
@@ -93,10 +99,24 @@ pub async fn run<O: Write, E: Write>(cli: Cli, out: &mut Out<O, E>) -> anyhow::R
             image,
             model,
             threshold,
-        } => commands::detect(&client, &image, model, threshold, out).await,
-        Command::Models => commands::models(&client, out).await,
+            save,
+            output,
+        } => {
+            let dst = output.or_else(|| save.then(|| annotate::default_path(&image)));
+            commands::detect(&client, &image, model, threshold, dst.as_deref(), out).await
+        }
+        Command::Models { ids: true } => {
+            // Fail fast: a shell is waiting on the completion.
+            let client = client.reconnect_for(std::time::Duration::ZERO);
+            for m in client.status_once().await?.models {
+                out.result(&format!("{}\t{}", m.id, m.kind));
+            }
+            Ok(())
+        }
+        Command::Models { ids: false } => commands::models(&client, out).await,
         Command::Pull { id } => commands::model_action(&client, &id, "pull", out).await,
         Command::Load { id } => commands::model_action(&client, &id, "load", out).await,
         Command::Unload { id } => commands::model_action(&client, &id, "unload", out).await,
+        Command::Completions { .. } => unreachable!("handled before connecting"),
     }
 }
