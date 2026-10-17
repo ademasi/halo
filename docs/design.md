@@ -337,7 +337,9 @@ net unloads), 5.6 GB with all three. A halod exiting gives the GenAI memory back
 GB).
 
 **Thermals.** With no heatsink, three vision nets at full load took the chip from 63 °C to
-~87 °C in five minutes with no throttling: throughput stayed flat.
+~87 °C in five minutes with no throttling: throughput stayed flat. A resident model that does
+nothing costs no measurable heat: idle with Qwen3-VL-2B loaded the chip cooled to ~60 °C as it
+did with nothing loaded (NNC 0 %), and halod went from 18 to 44 MB RSS.
 
 **Practicalities.**
 
