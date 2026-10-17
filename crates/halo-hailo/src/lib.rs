@@ -68,6 +68,12 @@ pub trait Device: Send + Sync {
     fn memory_mb(&self) -> Option<u64> {
         None
     }
+
+    /// `(used, total)` MB of the accelerator's memory as the device reports
+    /// it, models and runtime together; None if it cannot be read.
+    fn memory_reading_mb(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

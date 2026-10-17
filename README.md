@@ -114,7 +114,7 @@ A model entry:
 | `kind` | required | `asr`, `llm`, `vlm`, `detect`, `face`, `embed` or `classify` |
 | `hef` | required | path: absolute, `~/`-relative or relative to `models_dir` |
 | `url` | none | where `pull` downloads the HEF from |
-| `pinned` | `false` | load at start and never unload for idleness or room |
+| `pinned` | `false` | load at start and never unload for idleness or room; a pinned ASR/LLM/VLM also keeps halod from its idle restart, so every GenAI model loaded meanwhile stays too |
 | `host_mb` | 400 for llm/vlm, else HEF size + 100 | host RAM the load peaks at, for the RAM guard |
 | `device_mb` | HEF size × 1.1 + 30 | Hailo memory the model takes, for the dashboard estimate |
 | `aliases` | `[]` | other names that select this model |
@@ -263,8 +263,9 @@ Known differences from the real APIs:
   ~5 min and answers 503 with the reason meanwhile, instead of crash-looping.
 - Host RAM: halod idles at ~20 MB and takes ~45–65 MB with models loaded; a load peaks at
   ~0.4 GB, which the RAM guard reserves.
-- The dashboard's Hailo memory figure (`Hailo ~3.4/8 GB`) is an estimate from the loaded
-  models' HEF sizes, not a reading.
+- The dashboard's Hailo memory figure is the device's own reading (`Hailo 5.1/7 GB`: models
+  plus the runtime on the chip, read every ~10 s), or an estimate from the loaded models' HEF
+  sizes (`Hailo ~3.4/8 GB`) when the device cannot be read.
 
 ## Development
 

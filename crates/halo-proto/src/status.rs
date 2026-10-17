@@ -15,7 +15,12 @@ pub struct DeviceStatus {
     /// catalog and HEF sizes, not a reading.
     #[serde(default)]
     pub mem_used_est_mb: u64,
-    /// The accelerator's own memory in MB (8192 on the Hailo-10H).
+    /// Device memory in use in MB as the device reports it (models and its
+    /// own runtime together), read every ~10 s; None if it cannot be read.
+    #[serde(default)]
+    pub mem_used_mb: Option<u64>,
+    /// The accelerator's own memory in MB: the reading's total (7221 on the
+    /// Hailo-10H) or the nominal size (8192).
     #[serde(default)]
     pub mem_total_mb: Option<u64>,
     /// Set while the device does not answer; loads are refused meanwhile.
@@ -68,7 +73,8 @@ mod tests {
                 host_mem_available_mb: 2900,
                 host_mem_total_mb: 8060,
                 mem_used_est_mb: 3400,
-                mem_total_mb: Some(8192),
+                mem_used_mb: Some(5217),
+                mem_total_mb: Some(7221),
                 error: None,
             },
             pid: 42,
@@ -89,5 +95,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!((s.pid, s.rss_mb, s.restarting, s.device.error), (0, 0, None, None));
+        assert_eq!(s.device.mem_used_mb, None);
     }
 }

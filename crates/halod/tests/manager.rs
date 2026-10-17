@@ -12,7 +12,7 @@ use std::time::Duration;
 use halo_hailo::{Error, Finish};
 use halo_proto::{ModelState, RequestState};
 use halod::Config;
-use halod::manager::{JobEvent, JobOutput, ManagerError};
+use halod::manager::{JobEvent, JobOutput, ManagerError, Options};
 use manager_common::*;
 
 const LONG: Duration = Duration::from_secs(5);
@@ -444,6 +444,49 @@ async fn a_failed_genai_load_restarts_halod() {
 }
 
 #[tokio::test]
+async fn failed_genai_loads_hold_the_next_halods_pinned_load_back() {
+    let dir = temp_dir("failed-loads");
+    let count_file = dir.join("halod.failed-loads");
+    let opts = Options {
+        retry_delay: Duration::from_millis(300),
+        failed_loads: Some(count_file.clone()),
+        ..test_options()
+    };
+    let count = || {
+        std::fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    for _ in 0..2 {
+        let device = Arc::new(TestDevice {
+            open_error: Some(Error::Runtime(
+                "LLM::create: HAILO_COMMUNICATION_CLOSED (status 62)".into(),
+            )),
+            ..TestDevice::default()
+        });
+        let (m, _) = manager(llm_config(&["a"]), device, opts.clone());
+        let err = m.submit("a", chat("x"), "t".into()).await.err().unwrap();
+        assert!(matches!(err, ManagerError::Restarting(_)), "{err:?}");
+    }
+    assert_eq!(count(), "2");
+
+    // The next halod waits 300 ms × 2 before loading its pinned model.
+    let device = Arc::new(TestDevice::default());
+    let mut cfg = llm_config(&["a"]);
+    cfg.models[0].pinned = true;
+    let (m, _) = manager(cfg, device.clone(), opts);
+    let t0 = std::time::Instant::now();
+    m.start();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(device.opens.load(Ordering::SeqCst), 0, "held back");
+    wait_for("the pinned load", LONG, || state_of(&m, "a") == ModelState::Ready).await;
+    assert!(t0.elapsed() >= Duration::from_millis(600), "{:?}", t0.elapsed());
+    assert_eq!(count(), "0", "a load that works resets the count");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_panicking_request_fails_alone_and_restarts_halod() {
     let device = Arc::new(TestDevice::default());
     let (m, _) = manager(llm_config(&["a"]), device, test_options());
@@ -498,6 +541,26 @@ async fn status_reports_memory_temperature_process_and_tok_per_s() {
     let rec = &s.recent[0];
     assert_eq!((rec.peer.as_str(), rec.completion_tokens), ("1.2.3.4:5", Some(3)));
     assert!(rec.tok_per_s.is_some() && rec.finished_at.is_some());
+}
+
+#[tokio::test]
+async fn status_shows_the_device_memory_reading_when_there_is_one() {
+    let device = Arc::new(TestDevice {
+        memory: Some((5217, 7221)),
+        ..TestDevice::default()
+    });
+    let (m, _) = manager(llm_config(&["a"]), device, test_options());
+    m.start();
+    wait_for("a memory reading", LONG, || m.status().device.mem_used_mb.is_some()).await;
+    let d = m.status().device;
+    assert_eq!((d.mem_used_mb, d.mem_total_mb), (Some(5217), Some(7221)));
+
+    let (m, _) = manager(llm_config(&["a"]), Arc::new(TestDevice::default()), test_options());
+    m.start();
+    wait_for("a temperature", LONG, || m.status().device.temperature_c.is_some()).await;
+    let d = m.status().device;
+    assert_eq!(d.mem_used_mb, None, "no reading: the estimate stays");
+    assert_eq!(d.mem_total_mb, Some(8192), "the nominal size");
 }
 
 #[tokio::test]

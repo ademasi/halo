@@ -54,6 +54,13 @@ unsafe extern "C" {
         err_len: usize,
     ) -> c_int;
     fn halo_device_temperature(dev: *mut HaloDevice, celsius: *mut f32, err: *mut c_char, err_len: usize) -> c_int;
+    fn halo_device_memory(
+        dev: *mut HaloDevice,
+        used_kib: *mut i64,
+        total_kib: *mut i64,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
 }
 
 /// Owning handle to the C++ device; closed on drop.
@@ -183,6 +190,15 @@ impl Device for HailoDevice {
     /// models.
     fn memory_mb(&self) -> Option<u64> {
         Some(8192)
+    }
+
+    fn memory_reading_mb(&self) -> Option<(u64, u64)> {
+        let (mut used, mut total, mut err) = (0i64, 0i64, ErrBuf::new());
+        // SAFETY: valid device and out-pointers.
+        let status = unsafe { halo_device_memory(self.dev.0, &mut used, &mut total, err.ptr(), err.len()) };
+        err.check(status).ok()?;
+        let mb = |kib: i64| u64::try_from(kib).ok().map(|k| k / 1024);
+        Some((mb(used)?, mb(total)?))
     }
 }
 

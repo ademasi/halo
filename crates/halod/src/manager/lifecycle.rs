@@ -9,6 +9,7 @@ use halo_proto::{ModelState, RequestState, now_ms};
 use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 
+use super::failures;
 use super::queue::Queue;
 use super::worker::{self, Work};
 use super::{Inner, MAX_QUEUED, MAX_RETRY_DELAY, ManagerError, Worker};
@@ -134,8 +135,12 @@ impl Inner {
                 .unwrap_or_else(|_| Err(Error::Runtime("model thread panicked".into()))),
             Err(e) => Err(Error::Runtime(format!("cannot spawn model thread: {e}"))),
         };
+        let failed_loads = self.opts.failed_loads.as_deref();
         match result {
             Ok(opened) => {
+                if kind.is_genai() {
+                    failures::record(failed_loads, false);
+                }
                 self.with_slot(id, |s| {
                     s.worker = Some(Worker { queue, exited: exit_rx });
                     s.frame_shape = opened.frame_shape;
@@ -155,6 +160,7 @@ impl Inner {
                 // A failed GenAI load can leave the chip degraded until the
                 // process exits; the next try belongs to a fresh halod.
                 if kind.is_genai() && matches!(e, Error::Runtime(_)) {
+                    failures::record(failed_loads, true);
                     let why = format!("loading {id} failed: {e}");
                     self.request_recycle(why.clone());
                     return Err(ManagerError::Restarting(why));
@@ -329,12 +335,24 @@ impl Inner {
 
 /// Load a pinned model, retrying with backoff while the device is busy, the
 /// host is short of memory or the runtime fails; gives up on errors a retry
-/// cannot fix (missing or bad HEF).
+/// cannot fix (missing or bad HEF). A pinned GenAI model first waits out
+/// the GenAI loads that failed in earlier processes (see `failures`).
 pub(super) async fn load_pinned(inner: Weak<Inner>, id: String) {
-    let mut delay = match inner.upgrade() {
-        Some(i) => i.opts.retry_delay,
-        None => return,
+    let Some(strong) = inner.upgrade() else { return };
+    let mut delay = strong.opts.retry_delay;
+    let failed = match strong.kind_of(&id) {
+        Some(kind) if kind.is_genai() => failures::count(strong.opts.failed_loads.as_deref()),
+        _ => 0,
     };
+    drop(strong);
+    let wait = failures::hold_back(failed, delay);
+    if !wait.is_zero() {
+        warn!(
+            "{failed} GenAI load(s) failed in a row before this start; loading pinned {id} in {} s",
+            wait.as_secs_f32()
+        );
+        tokio::time::sleep(wait).await;
+    }
     loop {
         let Some(strong) = inner.upgrade() else { return };
         let err = match strong.load(&id).await {

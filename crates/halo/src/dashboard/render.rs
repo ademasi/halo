@@ -77,11 +77,11 @@ fn header(app: &App, w: usize) -> Line<'static> {
         parts.push((2, format!("halod {} MB", s.rss_mb), Style::new()));
     }
     if let Some(total) = s.device.mem_total_mb {
-        parts.push((
-            1,
-            format!("Hailo ~{}", gb_of(s.device.mem_used_est_mb, total)),
-            Style::new(),
-        ));
+        let hailo = match s.device.mem_used_mb {
+            Some(used) => format!("Hailo {}", gb_of(used, total)),
+            None => format!("Hailo ~{}", gb_of(s.device.mem_used_est_mb, total)),
+        };
+        parts.push((1, hailo, Style::new()));
     }
     if let Some(c) = s.device.temperature_c {
         let style = if c >= 85.0 { t.warn() } else { Style::new() };
@@ -515,6 +515,13 @@ mod tests {
             narrow,
             "● halo hailo-host:8840 · hailo-host RAM 2.8 GB free · Hailo ~3.5/8 GB"
         );
+        // A reading from the device replaces the estimate.
+        let mut read = busy_app(now);
+        if let Some(st) = read.status.as_mut() {
+            st.device.mem_used_mb = Some(5217);
+            st.device.mem_total_mb = Some(7221);
+        }
+        assert!(header(&read, 160).to_string().contains(" · Hailo 5.1/7 GB · "));
         let (models, activity, status) = (find("Models (6)"), find("Activity"), find("● 2 active / 1 queued"));
         assert!(models < activity && activity < status);
         assert!(rows[models + 2].starts_with("❯  asr"), "cursor on the first model");

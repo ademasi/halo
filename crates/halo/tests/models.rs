@@ -94,6 +94,10 @@ async fn events_stream_status_then_model_changes() {
 /// A fake halod that does what systemd does with exit 75: once it decides
 /// to restart, the server shuts down and a fresh one takes the same port.
 async fn spawn_restarting_halod() -> String {
+    spawn_restarting_halod_with(halod::Config::default()).await
+}
+
+async fn spawn_restarting_halod_with(base: halod::Config) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -101,7 +105,7 @@ async fn spawn_restarting_halod() -> String {
         loop {
             let cfg = halod::Config {
                 token: "tok".into(),
-                ..halod::Config::default()
+                ..base.clone()
             };
             let (app, state) = halod::fake_app(cfg);
             state.manager.start();
@@ -120,6 +124,27 @@ async fn spawn_restarting_halod() -> String {
         }
     });
     format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn unloading_a_pinned_model_says_that_it_comes_back() {
+    let mut cfg = halod::Config::default();
+    cfg.models.iter_mut().find(|m| m.id == "qwen3-vl-2b").unwrap().pinned = true;
+    let base = spawn_restarting_halod_with(cfg).await;
+    let client = Client::new(&base, Some("tok".into())).unwrap();
+    commands::model_action(&client, "qwen3-vl-2b", "load", &mut Out::capture(false))
+        .await
+        .unwrap();
+    let mut out = Out::capture(false);
+    commands::model_action(&client, "qwen3-vl-2b", "unload", &mut out)
+        .await
+        .unwrap();
+    let text = out.stdout_text();
+    assert!(
+        text.ends_with(" s, nothing loaded, qwen3-vl-2b pinned: loading again\n")
+            || text.ends_with(" s, qwen3-vl-2b loaded\n"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

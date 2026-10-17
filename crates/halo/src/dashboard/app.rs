@@ -554,6 +554,7 @@ pub(crate) mod tests {
                 host_mem_available_mb: 2900,
                 host_mem_total_mb: 8000,
                 mem_used_est_mb: 3600,
+                mem_used_mb: None,
                 mem_total_mb: Some(8192),
                 error: None,
             },

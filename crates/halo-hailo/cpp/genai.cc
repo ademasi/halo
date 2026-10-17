@@ -120,6 +120,22 @@ extern "C" int halo_device_temperature(HaloDevice *dev, float *celsius, char *er
     });
 }
 
+// Memory of the accelerator's own Linux (total − available), in KiB, read over
+// the device connection halod already holds: a new Device per reading (as
+// `hailortcli monitor` opens) costs the 10H a session each time.
+extern "C" int halo_device_memory(HaloDevice *dev, int64_t *used_kib, int64_t *total_kib, char *err, size_t err_len)
+{
+    *used_kib = -1;
+    *total_kib = -1;
+    return halo::guard(err, err_len, [&] {
+        std::lock_guard<std::mutex> lock(dev->control);
+        auto s = take(physical(dev).query_performance_stats(), "query_performance_stats");
+        *used_kib = s.ram_size_used;
+        *total_kib = s.ram_size_total;
+        return 0;
+    });
+}
+
 // ---------------------------------------------------------------- speech2text
 
 struct HaloAsr {

@@ -35,6 +35,8 @@ pub struct TestDevice {
     /// While false, temperature reads fail like on a wedged chip.
     pub responding: Arc<AtomicBool>,
     pub temperature_reads: Arc<AtomicU32>,
+    /// What `memory_reading_mb` answers.
+    pub memory: Option<(u64, u64)>,
 }
 
 impl Default for TestDevice {
@@ -49,6 +51,7 @@ impl Default for TestDevice {
             job_time: Duration::from_millis(60),
             responding: Arc::new(AtomicBool::new(true)),
             temperature_reads: Arc::default(),
+            memory: None,
         }
     }
 }
@@ -61,6 +64,10 @@ impl Device for TestDevice {
     fn temperature_c(&self) -> Option<f32> {
         self.temperature_reads.fetch_add(1, Ordering::SeqCst);
         self.responding.load(Ordering::SeqCst).then_some(50.0)
+    }
+
+    fn memory_reading_mb(&self) -> Option<(u64, u64)> {
+        self.memory
     }
 
     fn open_asr(&self, hef: &Path) -> Result<Box<dyn Asr>> {
@@ -230,6 +237,7 @@ pub fn test_options() -> Options {
         meminfo: Arc::new(|| (4000u64, 8000u64)) as MemInfoFn,
         tick: Duration::from_millis(50),
         retry_delay: Duration::from_millis(20),
+        failed_loads: None,
     }
 }
 

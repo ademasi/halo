@@ -108,10 +108,20 @@ pub async fn model_action<O: Write, E: Write>(
                         .filter(|m| m.state.is_loaded())
                         .map(|m| m.id.as_str())
                         .collect();
-                    let left = match loaded.as_slice() {
+                    let mut left = match loaded.as_slice() {
                         [] => "nothing loaded".to_owned(),
                         ids => format!("{} loaded", ids.join(", ")),
                     };
+                    // A fresh halod loads its pinned models again at once.
+                    let reloading: Vec<&str> = new
+                        .models
+                        .iter()
+                        .filter(|m| m.pinned && !m.state.is_loaded())
+                        .map(|m| m.id.as_str())
+                        .collect();
+                    if !reloading.is_empty() {
+                        left.push_str(&format!(", {} pinned: loading again", reloading.join(", ")));
+                    }
                     row.outcome = Some(Ok(format!("unloaded · halod restarted in {secs:.1} s")));
                     out.end_rows(&[row.row(&theme)]);
                     if out.json {

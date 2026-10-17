@@ -14,6 +14,7 @@
 //! lock that serializes its load, unload and enqueue, and `load_gate` lets
 //! one model load at a time so the RAM guard sees the previous load's cost.
 
+mod failures;
 mod health;
 mod lifecycle;
 mod pull;
@@ -53,6 +54,8 @@ const JOB_EVENT_BUFFER: usize = 256;
 /// Requests waiting for one model beyond which new ones get 503 (each may
 /// hold an hour of decoded audio).
 pub const MAX_QUEUED: usize = 32;
+/// The device memory is read along with every this-many temperature reads.
+const MEMORY_READ_EVERY: u32 = 10;
 
 /// An encoded image (JPEG/PNG/WebP bytes) for the VLM; the manager decodes
 /// it and resizes it to the model's frame shape.
@@ -228,6 +231,9 @@ pub struct Options {
     pub tick: Duration,
     /// First retry delay for pinned loads (doubles up to [`MAX_RETRY_DELAY`]).
     pub retry_delay: Duration,
+    /// File that counts failed GenAI loads across restarts, so that pinned
+    /// GenAI loads back off (see `failures`); None = not counted.
+    pub failed_loads: Option<PathBuf>,
 }
 
 /// Longest wait between two attempts at loading a pinned model.
@@ -235,14 +241,16 @@ pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 
 impl Options {
     /// On the fake backend every model counts as downloaded, pulls are
-    /// simulated and the RAM guard is off.
+    /// simulated, the RAM guard is off and failed loads are not counted.
     pub fn new(fake: bool) -> Self {
+        let runtime_dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
         Self {
             assume_present: fake,
             ram_guard: !fake,
             meminfo: Arc::new(meminfo),
             tick: Duration::from_secs(1),
             retry_delay: Duration::from_secs(5),
+            failed_loads: (!fake).then(|| runtime_dir.join("halod.failed-loads")),
         }
     }
 }
@@ -296,6 +304,9 @@ struct Inner {
     /// Why halod restarts, once it was decided (see `recycle`).
     recycle: Mutex<Option<String>>,
     health: Health,
+    /// Last `(used, total)` device memory reading, and temperature reads
+    /// since it.
+    device_memory: Mutex<(Option<(u64, u64)>, u32)>,
     /// Unix ms.
     started_at: u64,
 }
@@ -355,6 +366,7 @@ impl Manager {
             http: OnceLock::new(),
             recycle: Mutex::new(None),
             health: Health::new(opts.tick),
+            device_memory: Mutex::new((None, MEMORY_READ_EVERY)),
             opts,
             started_at: now_ms(),
         };
@@ -683,6 +695,7 @@ impl Inner {
         let models = slots.iter().map(Slot::info).collect();
         let mem_used_est_mb = slots.iter().filter(|s| s.worker.is_some()).map(|s| s.device_mb).sum();
         drop(slots);
+        let reading = self.device_memory.lock().0;
         let records = self.records.lock();
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -698,7 +711,8 @@ impl Inner {
                 host_mem_available_mb: available,
                 host_mem_total_mb: total,
                 mem_used_est_mb,
-                mem_total_mb: self.device.memory_mb(),
+                mem_used_mb: reading.map(|(used, _)| used),
+                mem_total_mb: reading.map(|(_, total)| total).or_else(|| self.device.memory_mb()),
                 error,
             },
             models,
@@ -720,6 +734,18 @@ impl Inner {
             }
         };
         self.report(self.health.record(reading));
+        let due = {
+            let mut m = self.device_memory.lock();
+            m.1 += 1;
+            reading.is_some() && m.1 >= MEMORY_READ_EVERY
+        };
+        if due {
+            let device = self.device.clone();
+            let read = tokio::task::spawn_blocking(move || device.memory_reading_mb());
+            if let Ok(memory) = tokio::time::timeout(HANG_AFTER, read).await {
+                *self.device_memory.lock() = (memory.ok().flatten(), 0);
+            }
+        }
     }
 
     /// Log a health change once and push a fresh status.

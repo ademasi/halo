@@ -123,10 +123,10 @@ Model states: `absent` (no file), `downloading`, `unloaded`, `loading`, `ready`,
   load's peak, not its steady state (§6).
 - **Vision nets** unload in-process after `vision_idle_unload_s`. GenAI models never do; see
   the next section.
-- **Device health.** The temperature is read every second off the async threads. After three
-  failed reads the device is flagged in the status and loads get 503 until it answers again.
-  When the runtime reports the device lost, halod exits with status 1 and systemd starts a new
-  one.
+- **Device health.** The temperature is read every second off the async threads, and the
+  device's memory every tenth time, over the device connection halod holds. After three failed
+  reads the device is flagged in the status and loads get 503 until it answers again. When the
+  runtime reports the device lost, halod exits with status 1 and systemd starts a new one.
 - **Records.** Every request gets a record (model, peer, state, progress, tokens, tok/s, audio
   seconds, real-time factor, error). The last 200 are kept in memory for the dashboard.
 
@@ -147,6 +147,14 @@ closes an ASR, LLM or VLM while it runs. To free the chip it restarts:
 
 The official SDKs retry a 503 after `Retry-After`, so clients mostly see a pause. `halo unload`
 waits for the new process and reports how long the restart took.
+
+A `pinned` GenAI model is loaded by every fresh halod, so it is never idle and halod skips the
+idle restart altogether: GenAI models loaded on request meanwhile stay loaded too. Unloading a
+pinned model restarts halod, which loads it again. After a failed GenAI load the fresh halod
+would load a pinned model at once, and on a chip that keeps refusing that means a 3 GB HEF over
+the link every ~20 s. So halod counts GenAI loads that failed in a row in
+`$XDG_RUNTIME_DIR/halod.failed-loads` and holds the first pinned GenAI load back by 5 s ×
+2^(n−1), at most 5 min; a GenAI load that works resets the count.
 
 Start-up is patient: one halod per user (`$XDG_RUNTIME_DIR/halod.lock`), and if the device does
 not open (it can refuse for minutes after a halod that wedged it exits), halod retries for about
@@ -203,16 +211,24 @@ or multipart `image`. Inputs are letterboxed to the net; results are in original
   classifier ships in the seed catalog).
 
 **Control.** `GET /halo/status` is a snapshot: device (arch, firmware, temperature, host RAM,
-estimated Hailo memory, error), models with state and timings, queues, active and recent
-requests, `pid`, `started_at`, `rss_mb` and `restarting`. `GET /halo/events` is SSE: `status`
-every second, `model` on state changes, `request` on progress, `log` lines. The client renders
-from these only. `POST /halo/models/{id}/load|unload|pull` and
-`POST /halo/requests/{id}/abort` act.
+Hailo memory as read and as estimated, error), models with state and timings, queues, active and
+recent requests, `pid`, `started_at`, `rss_mb` and `restarting`. `GET /halo/events` is SSE:
+`status` every second, `model` on state changes, `request` on progress, `log` lines. The client
+renders from these only. `POST /halo/models/{id}/load|unload|pull` and `POST
+/halo/requests/{id}/abort` act.
 
 ## 6. Hailo-10H findings
 
 Measured on a Raspberry Pi CM5 (8 GB RAM) with a Hailo-10H on a PCIe Gen2 x1 link,
 HailoRT 5.4.0, in 2026-10. They are why halod looks the way it does.
+
+**The runtime runs on the accelerator.** The 10H runs its own Linux (Yocto, kernel 5.15) with
+`hailort_server` on it. On a discrete 10H, libhailort's `VDevice` is an hRPC client of that
+server (`VDeviceHrpcClient`), and so is every `Device` a tool such as `hailortcli monitor`
+opens. The model scheduler and the models' buffers live on the chip; the host streams HEFs and
+frames. Each GenAI object opens its own session on a fixed port (LLM 12145, VLM 12147,
+Speech2Text 12149), served by one thread on the device. The device log (`hailortcli logs
+runtime`, a ring of about ten minutes) prints every generated token at info level.
 
 **One GenAI process per chip.** Two processes using GenAI (Speech2Text, LLM, VLM) at the same
 time can freeze the chip, even with the same VDevice group id. Classic vision nets can share the
@@ -227,8 +243,30 @@ stay degraded until the process exits. Closing a GenAI model also gives back alm
 device memory (Qwen2.5-1.5B: 70 of 2500 MB). The first GenAI load of a fresh process always
 worked. Hence the recycle in §4.
 
-**One LLM/VLM at a time.** Whisper coexists with one LLM or VLM; two LLM/VLMs in one process do
-not. halod answers 409 for a second one instead of swapping.
+**One LLM/VLM per chip.** `LLM::create` and `VLM::create` first take the device's only KV cache
+(`KvCacheFlag` in `hailort_server`, a lock held until the model closes), so a second one fails
+with "KV-Cache is already in use by another model", from any process. Speech2Text takes no KV
+cache: Whisper coexists with one LLM or VLM. halod answers 409 for a second LLM/VLM instead of
+swapping.
+
+**One generation at a time per model.** The API allows one active generator per LLM/VLM, and
+the server serializes generations on a mutex. There is no batching and no second context to
+decode in parallel; `save_context()`/`load_context()` swap a conversation's KV cache between
+generations, not during one. Requests for one model therefore queue.
+
+**Different models share the chip.** Measured through halod with Qwen3-VL-2B, Whisper-Small and
+YOLOv8n loaded in one process (80-token answers, a 60 s English clip, 2–3 images per second):
+
+| running together | chat | Whisper-Small | YOLOv8n per image |
+|---|---:|---:|---:|
+| each alone | 4.66 tok/s | 0.25–0.30 × real time | 33 ms |
+| chat + detect | 4.57 tok/s | | 185 ms |
+| chat + transcription | 3.88 tok/s | 0.50 × real time | |
+| all three | 3.82 tok/s | 0.51 × real time | 274 ms |
+
+A detection that waits for the scheduler costs about one decode step. An image prompt and
+detections overlap the same way. Two chats for the one model run back to back: the second's
+first token came 0.4 s after the first answer ended.
 
 **No soft reset.** Soft reset is not implemented on the 10H, so a degraded chip cannot be reset
 from userspace. Exiting the process is the recovery halod relies on; right after a wedged chip
@@ -285,14 +323,18 @@ MobileFaceNet ~2990, ResNet-v1-18 ~1700, SCRFD-10G ~253, YOLOv8n ~228, YOLOv11s 
 nets share the chip round-robin: two nets together run at ~70 % of their solo speed each, with
 a higher total.
 
-**Memory.** Weights live in the 10H's own 8 GB, so the host side stays small: halod idles at
-~20 MB and at ~45–65 MB with models loaded. Loading peaks higher. LLM/VLM HEFs are streamed to
-the chip in 64 MB pieces (one process loading Whisper-Small, Qwen2.5-1.5B and Qwen2-VL-2B peaked
-at 432 MB); Whisper and vision HEFs are read whole (Whisper-Small peaked at 425 MB). The default
+**Memory.** Weights live in the 10H's own 8 GB, so the host side stays small: halod idles at ~20
+MB and at ~45–65 MB with models loaded. Loading peaks higher. LLM/VLM HEFs are streamed to the
+chip in 64 MB pieces (one process loading Whisper-Small, Qwen2.5-1.5B and Qwen2-VL-2B peaked at
+432 MB); Whisper and vision HEFs are read whole (Whisper-Small peaked at 425 MB). The default
 `host_mb` is therefore 400 MB for HEFs over 1 GB and the HEF size + 100 MB otherwise. Device
 memory per model, from `hailortcli monitor`, is about the HEF size × 1.1 + 30 MB (Whisper-Small
-439 MB, Qwen2.5-1.5B 2496 MB, Qwen2-VL-2B 3326 MB); the dashboard's Hailo memory figure is that
-estimate, not a reading.
+439 MB, Qwen2.5-1.5B 2496 MB, Qwen2-VL-2B 3326 MB); that is the `mem_used_est_mb` the status
+reports next to the device's reading. The monitor and halod's reading report the device's own
+Linux (total − available, 7221 MB total): about 1.5 GB in use with nothing loaded, then
+Qwen3-VL-2B +3460 MB, Whisper-Small +435 MB and YOLOv8n +152 MB (129 MB of it come back when the
+net unloads), 5.6 GB with all three. A halod exiting gives the GenAI memory back (5.5 → 1.65
+GB).
 
 **Thermals.** With no heatsink, three vision nets at full load took the chip from 63 °C to
 ~87 °C in five minutes with no throttling: throughput stayed flat.
@@ -306,6 +348,15 @@ estimate, not a reading.
   video`) fixes that without restarting the user manager (with `NoNewPrivileges=no` for the
   unit, since the setgid bit is ignored under `NoNewPrivileges=yes`).
 - `hailortcli run` does not support the 10H; use `hailortcli run2`.
+- Every `Device` a process opens is a session on the chip. `hailortcli monitor` has no one-shot
+  mode, and stopping it with SIGTERM (as `timeout` does by default) leaves its session's memory
+  on the device: about 3 MB per run, measured while kernel CMA allocations on the device were
+  failing, which they did with Qwen3-VL-2B loaded and for a while after. Polled every 30 s that
+  is ~6 MB a minute, and it stayed taken after halod exited too. SIGINT ends the monitor cleanly
+  and costs nothing (`timeout -s INT 5
+  hailortcli monitor`); `fw-control identify` costs nothing either. halod reads memory and
+  temperature over the device connection it holds, so its status adds no sessions.
+- `hailortcli measure-power` fails on the 10H (`HAILO_OPEN_FILE_FAILURE`).
 - The GenAI HEFs at `https://dev-public.hailo.ai/v5.4.0/blob/<file>` answer GET only; HEAD
   returns 404. A ranged GET (`Range: bytes=0-0`) gives the size in `Content-Range`.
 
