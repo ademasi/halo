@@ -143,7 +143,7 @@ turns colors off in one-shot output. Partial transcripts live in `$XDG_STATE_HOM
 | `whisper-base`, `whisper-tiny` | asr | by name | 1–2 s |
 | `qwen3-1.7b` | llm | by name only | 10–15 s |
 | `yolov11s` (default), `yolov8n` | detect | `/halo/vision/detect` | < 0.5 s |
-| `yolov8s_pose` (default), `yolov8m_pose` | pose | `/halo/vision/pose` | < 1 s |
+| `yolov8m_pose` (default), `yolov8s_pose` | pose | `/halo/vision/pose` | < 1 s |
 | `scrfd_10g` | face | `/halo/vision/faces`, `/halo/vision/embed` (to find the face) | < 0.5 s |
 | `arcface_mobilefacenet` | embed | `/halo/vision/embed` | < 0.5 s |
 

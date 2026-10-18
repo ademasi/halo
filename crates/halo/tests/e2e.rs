@@ -291,7 +291,7 @@ async fn pose_prints_a_table_and_draws_the_people() {
     assert!(ok, "{err}");
     let saved = dir.path().join("crowd.pose.png");
     assert!(
-        err.contains("1 person · yolov8s_pose · 320×240") && err.contains(saved.to_str().unwrap()),
+        err.contains("1 person · yolov8m_pose · 320×240") && err.contains(saved.to_str().unwrap()),
         "{err}"
     );
     let lines: Vec<&str> = out.lines().collect();

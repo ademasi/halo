@@ -107,7 +107,7 @@ async fn pose_nets_are_listed_and_unload_in_process_like_other_vision_nets() {
         .filter(|m| m.kind == ModelKind::Pose)
         .map(|m| m.id.as_str())
         .collect();
-    assert_eq!(pose, ["yolov8s_pose", "yolov8m_pose"]);
+    assert_eq!(pose, ["yolov8m_pose", "yolov8s_pose"]);
     let (s, body) = call(&app, "GET", "/v1/models/yolov8s_pose").await;
     assert_eq!((s, &body["kind"]), (StatusCode::OK, &serde_json::json!("pose")));
 

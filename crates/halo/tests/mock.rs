@@ -101,7 +101,7 @@ async fn pose(Json(body): Json<Value>) -> Json<PoseResponse> {
     let mut keypoints = [[16.0, 8.0, 0.9]; 17];
     keypoints[3][2] = 0.1;
     Json(PoseResponse {
-        model: body["model"].as_str().unwrap_or("yolov8s_pose").into(),
+        model: body["model"].as_str().unwrap_or("yolov8m_pose").into(),
         width: 32,
         height: 16,
         ms: 2.5,
@@ -305,17 +305,17 @@ async fn pose_table_and_json() {
         out.stdout_text(),
         "score     x1    y1    x2    y2  keypoints\n 0.75      4     1    28    15  16/17\n"
     );
-    assert_eq!(out.stderr_text(), "✓ 1 person · yolov8s_pose · 32×16 · 2.5 ms\n");
+    assert_eq!(out.stderr_text(), "✓ 1 person · yolov8m_pose · 32×16 · 2.5 ms\n");
 
     // --save: the annotated copy, named on the ✓ line.
     let dst = dir.path().join("x.pose.png");
     let mut out = Out::capture(false);
-    commands::pose(&client, &img, Some("yolov8m_pose".into()), None, Some(&dst), &mut out)
+    commands::pose(&client, &img, Some("yolov8s_pose".into()), None, Some(&dst), &mut out)
         .await
         .unwrap();
     assert_eq!(
         out.stderr_text(),
-        format!("✓ 1 person · yolov8m_pose · 32×16 · 2.5 ms → {}\n", dst.display())
+        format!("✓ 1 person · yolov8s_pose · 32×16 · 2.5 ms → {}\n", dst.display())
     );
     let saved = image::open(&dst).unwrap().to_rgb8();
     assert_eq!(saved.width(), 32, "the stats strip only adds rows");

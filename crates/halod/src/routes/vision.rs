@@ -339,7 +339,7 @@ mod tests {
         let (s, v) = post_json("/halo/vision/pose", json!({ "image": image })).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         let r: PoseResponse = serde_json::from_value(v).unwrap();
-        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov8s_pose", 1280, 720));
+        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov8m_pose", 1280, 720));
         assert_eq!(r.poses.len(), 1);
         let p = &r.poses[0];
         assert_eq!(p.score, FAKE_POSE_SCORE);
@@ -360,11 +360,11 @@ mod tests {
             assert_eq!(score < 0.5, FAKE_POSE_HIDDEN.contains(&j), "{j}: {score}");
         }
 
-        let fields = [("model", "yolov8m_pose"), ("threshold", "0.9")];
+        let fields = [("model", "yolov8s_pose"), ("threshold", "0.9")];
         let (s, v) = post_multipart("/halo/vision/pose", &png(64, 48), &fields).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         let r: PoseResponse = serde_json::from_value(v).unwrap();
-        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov8m_pose", 64, 48));
+        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov8s_pose", 64, 48));
         assert!(r.poses.is_empty());
 
         // A detector does not serve pose, nor a pose net detection.
