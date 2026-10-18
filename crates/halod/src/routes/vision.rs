@@ -1,4 +1,4 @@
-//! `/halo/vision/{detect,faces,embed,classify}`.
+//! `/halo/vision/{detect,faces,embed,classify,pose}`.
 //!
 //! Body: JSON `{"model"?, "image", "threshold"?, "top_k"?}` with the image as
 //! base64 or a `data:` URI, or multipart with an `image` file part and the
@@ -27,6 +27,7 @@ pub fn router() -> Router<AppState> {
         .route("/halo/vision/faces", task(VisionTask::Faces))
         .route("/halo/vision/embed", task(VisionTask::Embed))
         .route("/halo/vision/classify", task(VisionTask::Classify))
+        .route("/halo/vision/pose", task(VisionTask::Pose))
 }
 
 fn task(task: VisionTask) -> MethodRouter<AppState> {
@@ -211,7 +212,8 @@ mod tests {
     use axum::body::Body;
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
-    use halo_proto::{ClassifyResponse, DetectResponse, EmbedResponse, FacesResponse};
+    use halo_hailo::fake::{FAKE_POSE_HIDDEN, FAKE_POSE_SCORE};
+    use halo_proto::{ClassifyResponse, DetectResponse, EmbedResponse, FacesResponse, POSE_KEYPOINTS, PoseResponse};
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -329,6 +331,53 @@ mod tests {
             let norm: f32 = r.embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
             assert!((norm - 1.0).abs() < 1e-4);
         }
+    }
+
+    #[tokio::test]
+    async fn pose_finds_people_and_their_keypoints() {
+        let image = STANDARD.encode(png(1280, 720));
+        let (s, v) = post_json("/halo/vision/pose", json!({ "image": image })).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let r: PoseResponse = serde_json::from_value(v).unwrap();
+        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov8s_pose", 1280, 720));
+        assert_eq!(r.poses.len(), 1);
+        let p = &r.poses[0];
+        assert_eq!(p.score, FAKE_POSE_SCORE);
+        // The fake person, 272..400 x 176..464 of the 640x640 letterbox
+        // (scale 0.5, pad_y 140), in the original's pixels.
+        let want = [544.0, 72.0, 800.0, 648.0];
+        assert!(
+            p.bbox.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01),
+            "{:?}",
+            p.bbox
+        );
+        assert_eq!(p.keypoints.len(), POSE_KEYPOINTS.len());
+        for (j, [x, y, score]) in p.keypoints.iter().copied().enumerate() {
+            assert!(
+                (544.0..=800.0).contains(&x) && (72.0..=648.0).contains(&y),
+                "{j}: inside the box"
+            );
+            assert_eq!(score < 0.5, FAKE_POSE_HIDDEN.contains(&j), "{j}: {score}");
+        }
+
+        let fields = [("model", "yolov8m_pose"), ("threshold", "0.9")];
+        let (s, v) = post_multipart("/halo/vision/pose", &png(64, 48), &fields).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let r: PoseResponse = serde_json::from_value(v).unwrap();
+        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov8m_pose", 64, 48));
+        assert!(r.poses.is_empty());
+
+        // A detector does not serve pose, nor a pose net detection.
+        let (s, v) = post_json("/halo/vision/pose", json!({ "image": image, "model": "yolov8n" })).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        let (s, v) = post_json(
+            "/halo/vision/detect",
+            json!({ "image": image, "model": "yolov8s_pose" }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        let (s, v) = post_json("/halo/vision/pose", json!({ "image": image, "threshold": -0.1 })).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     }
 
     #[tokio::test]

@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use halo_hailo::{Device, Net};
-use halo_proto::{ClassifyResponse, DetectResponse, EmbedResponse, Face, FacesResponse, VisionTask};
+use halo_proto::{
+    ClassifyResponse, DetectResponse, EmbedResponse, Face, FacesResponse, POSE_KEYPOINTS, PoseResponse, VisionTask,
+};
 use halo_vision::{align_face, decode_image, run};
 use image::RgbImage;
 
@@ -102,6 +104,48 @@ fn detect_finds_the_obvious_objects() {
         assert_eq!(bus.detections[0].label, "bus", "{model} {:?}", bus.detections);
         let [x1, _, x2, _] = bus.detections[0].bbox;
         assert!(x1 > 150.0 && x2 > 560.0, "bus is on the right: {:?}", bus.detections[0]);
+    }
+}
+
+#[test]
+#[ignore = "needs the Hailo device (HALO_DEVICE=1)"]
+fn pose_finds_both_people_and_their_joints() {
+    let Some(dev) = device() else { return };
+    for model in ["yolov8s_pose", "yolov8m_pose"] {
+        let mut net = open(&dev, model);
+        let r: PoseResponse = bench(net.as_mut(), VisionTask::Pose, model, &image("obama_biden.jpg"));
+        println!("{model} obama_biden: {:?}", r.poses);
+        assert_eq!(r.poses.len(), 2, "{model}");
+        let mut people = r.poses.clone();
+        people.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+        // Obama stands left of Biden.
+        assert!(
+            people[0].bbox[0] < 200.0 && people[1].bbox[0] > 200.0,
+            "{model} {people:?}"
+        );
+        for p in &people {
+            let k = |name: &str| p.keypoints[POSE_KEYPOINTS.iter().position(|n| *n == name).unwrap()];
+            for name in ["nose", "left_shoulder", "right_shoulder", "left_hip", "right_hip"] {
+                assert!(k(name)[2] >= 0.5, "{model} {name}: {p:?}");
+            }
+            // Head above the shoulders above the hips; both face the camera,
+            // so their left shoulder is on the image's right.
+            let (ls, rs) = (k("left_shoulder"), k("right_shoulder"));
+            assert!(k("nose")[1] < ls[1].min(rs[1]), "{model} {p:?}");
+            assert!(
+                ls[1].max(rs[1]) < k("left_hip")[1].min(k("right_hip")[1]),
+                "{model} {p:?}"
+            );
+            assert!(ls[0] > rs[0], "{model} {p:?}");
+            // Every visible keypoint lies in the person's box (with some slack).
+            let [x1, y1, x2, y2] = p.bbox;
+            for [x, y, _] in p.keypoints.iter().filter(|k| k[2] >= 0.5) {
+                assert!(
+                    *x > x1 - 10.0 && *x < x2 + 10.0 && *y > y1 - 10.0 && *y < y2 + 10.0,
+                    "{model} {p:?}"
+                );
+            }
+        }
     }
 }
 

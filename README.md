@@ -5,12 +5,12 @@ An inference server for the Hailo-10H M.2 AI accelerator, and a console client f
 - **`halod`** (Rust) runs on the machine that holds the Hailo-10H. It owns the chip, loads models
   on demand and speaks the OpenAI and Anthropic APIs (chat, tools, images, transcription), the
   transcription protocol of [flm-transcribe](#api), and a few vision routes of its own (object
-  detection, faces, face embeddings, classification).
+  detection, body pose, faces, face embeddings, classification).
 - **`halo`** runs anywhere on the network: a live dashboard (models, running requests, logs) and
-  one-shot commands (`chat`, `see`, `transcribe`, `detect`, model control).
+  one-shot commands (`chat`, `see`, `transcribe`, `detect`, `pose`, model control).
 
 Models are Hailo's precompiled HEFs: Qwen3-VL-2B answers every chat and image request, Whisper
-transcribes, and YOLO, SCRFD and ArcFace serve the vision routes. Existing OpenAI or Anthropic
+transcribes, and YOLO (objects and body pose), SCRFD and ArcFace serve the vision routes. Existing OpenAI or Anthropic
 clients work by pointing their base URL at halod.
 
 Design, internals and what we learned about the Hailo-10H: [docs/design.md](docs/design.md).
@@ -111,7 +111,7 @@ A model entry:
 | key | default | meaning |
 |---|---|---|
 | `id` | required | name used in requests and by the client |
-| `kind` | required | `asr`, `llm`, `vlm`, `detect`, `face`, `embed` or `classify` |
+| `kind` | required | `asr`, `llm`, `vlm`, `detect`, `pose`, `face`, `embed` or `classify` |
 | `hef` | required | path: absolute, `~/`-relative or relative to `models_dir` |
 | `url` | none | where `pull` downloads the HEF from |
 | `pinned` | `false` | load at start and never unload for idleness or room; a pinned ASR/LLM/VLM also keeps halod from its idle restart, so every GenAI model loaded meanwhile stays too |
@@ -143,6 +143,7 @@ turns colors off in one-shot output. Partial transcripts live in `$XDG_STATE_HOM
 | `whisper-base`, `whisper-tiny` | asr | by name | 1–2 s |
 | `qwen3-1.7b` | llm | by name only | 10–15 s |
 | `yolov11s` (default), `yolov8n` | detect | `/halo/vision/detect` | < 0.5 s |
+| `yolov8s_pose` (default), `yolov8m_pose` | pose | `/halo/vision/pose` | < 1 s |
 | `scrfd_10g` | face | `/halo/vision/faces`, `/halo/vision/embed` (to find the face) | < 0.5 s |
 | `arcface_mobilefacenet` | embed | `/halo/vision/embed` | < 0.5 s |
 
@@ -166,6 +167,7 @@ halo see photo.jpg "What is this?"      # image + question to the VLM; --model, 
 halo transcribe meeting.ogg --lang fr   # ffmpeg → 16 kHz WAV → Whisper; writes meeting.txt + meeting.srt
 halo detect photo.jpg --model yolov11s  # label, score and box per object; --threshold
 halo detect photo.jpg -s                # also writes photo.detect.jpg: boxes, tags, stats strip
+halo pose photo.jpg -s                  # score, box and visible keypoints per person; photo.pose.jpg
 halo models                             # catalog with each model's state
 halo pull qwen3-1.7b                    # download a HEF that is not on disk
 halo load yolov8n
@@ -182,6 +184,11 @@ results and failures). `transcribe` takes several files, never overwrites `.txt`
 size and the inference time. It goes next to the input as `<stem>.detect.jpg` (`.png` unless the
 input is a JPEG); `-o PATH` picks another path, the format following its extension (jpg, png,
 webp). The boxes use the pixels as stored, like halod: EXIF orientation is not applied.
+
+`pose` takes the same flags. Its table gives each person's score, box and how many of the 17
+keypoints are visible (score 0.5 or more); `--json` has every keypoint. `pose --save` writes
+`<stem>.pose.jpg`: per person, in a color of its own, the box, a `person score` tag, the skeleton
+and a dot on each visible keypoint, with the same stats strip.
 
 Shell completion covers commands, flags and files; the fish script also asks halod for model ids
 when completing `load`/`unload`/`pull` and `--model` (filtered by kind):
@@ -218,7 +225,7 @@ Base URL `http://<hailo-host>:8840`. Every route but `/health` wants `Authorizat
 | `POST /v1/messages/count_tokens` | Anthropic SDK | counts the tools too |
 | `GET /api/ps` | Ollama's shape, as flm-transcribe reads it | loaded language models, the default chat model first |
 | `GET /health` | flm-transcribe | `{"status":"ok"}`; `"npu_available": false` while the device does not open |
-| `POST /halo/vision/{detect,faces,embed,classify}` | halo | JSON `{"image": base64 or data: URI, "model"?, "threshold"?, "top_k"?}` or multipart `image` |
+| `POST /halo/vision/{detect,pose,faces,embed,classify}` | halo | JSON `{"image": base64 or data: URI, "model"?, "threshold"?, "top_k"?}` or multipart `image` |
 | `GET /halo/status`, `GET /halo/events` (SSE) | halo | what the dashboard shows |
 | `POST /halo/models/{id}/{load,unload,pull}`, `POST /halo/requests/{id}/abort` | halo | unloading a GenAI model → 202 and a restart |
 
@@ -248,7 +255,8 @@ Known differences from the real APIs:
   144 tokens (frames are 512×288).
 - **One language model at a time.** Qwen3-VL-2B answers text and images. A request for another
   LLM while it is loaded gets 409; unload first.
-- **First-request load times:** Qwen3-VL ~13 s, Whisper-Small ~3 s, vision nets < 0.5 s.
+- **First-request load times:** Qwen3-VL ~13 s, Whisper-Small ~3 s, vision nets < 0.5 s (pose
+  nets 0.7–0.8 s).
 - **Restart instead of unload.** On the 10H, an LLM/VLM opened after another one was closed in
   the same process fails, and closing a GenAI model frees almost none of its device memory. So
   halod never unloads Whisper, LLM or VLM models while it runs. It restarts to free the chip:

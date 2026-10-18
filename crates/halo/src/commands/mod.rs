@@ -9,7 +9,7 @@ mod vision;
 pub use chat::{ChatOpts, chat};
 pub use models::{model_action, model_line, models};
 pub use transcribe::{TranscribeOpts, transcribe, transcribe_with_state};
-pub use vision::{data_uri, detect, detect_table};
+pub use vision::{data_uri, detect, detect_table, pose, pose_table};
 
 use futures::{Stream, StreamExt};
 

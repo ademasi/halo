@@ -18,11 +18,12 @@ complete -c halo -n "__fish_halo_using_subcommand completions" -f -a "bash elvis
 "#;
 
 /// The model kinds each command's `--model` takes.
-const MODEL_KINDS: [(&str, &str); 4] = [
+const MODEL_KINDS: [(&str, &str); 5] = [
     ("transcribe", "asr"),
     ("chat", "llm|vlm"),
     ("see", "vlm"),
     ("detect", "detect"),
+    ("pose", "pose"),
 ];
 
 pub fn script(shell: Shell) -> String {
@@ -78,6 +79,11 @@ mod tests {
             .unwrap();
         assert!(detect.contains("-d 'Detect model"), "{detect}");
         assert!(detect.ends_with("-x -a \"(__halo_models 'detect')\""), "{detect}");
+        assert!(s.contains("-a \"pose\""));
+        assert!(
+            s.contains("using_subcommand pose\" -s s -l save"),
+            "pose takes --save like detect"
+        );
         for (cmd, kinds) in MODEL_KINDS {
             let n = s.matches(&format!("using_subcommand {cmd}\" -l model ")).count();
             assert_eq!(n, 1, "{cmd}");

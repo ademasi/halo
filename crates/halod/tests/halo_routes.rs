@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use halo_proto::{ActionResponse, Event, ModelState, RequestState, Status};
+use halo_proto::{ActionResponse, Event, ModelKind, ModelState, RequestState, Status};
 use halod::Config;
 use http_body_util::BodyExt;
 use manager_common::*;
@@ -94,6 +94,34 @@ async fn model_actions_and_abort() {
     let resp = raw(&app, "POST", "/halo/models/yolov8n/load").await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers()["retry-after"], "5");
+}
+
+#[tokio::test]
+async fn pose_nets_are_listed_and_unload_in_process_like_other_vision_nets() {
+    let (app, _) = app();
+    let (_, body) = call(&app, "GET", "/halo/status").await;
+    let status: Status = serde_json::from_value(body).unwrap();
+    let pose: Vec<&str> = status
+        .models
+        .iter()
+        .filter(|m| m.kind == ModelKind::Pose)
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(pose, ["yolov8s_pose", "yolov8m_pose"]);
+    let (s, body) = call(&app, "GET", "/v1/models/yolov8s_pose").await;
+    assert_eq!((s, &body["kind"]), (StatusCode::OK, &serde_json::json!("pose")));
+
+    let (s, body) = call(&app, "POST", "/halo/models/yolov8s_pose/load").await;
+    assert_eq!(
+        (s, &body["model"]["state"]),
+        (StatusCode::OK, &serde_json::json!("ready"))
+    );
+    // A vision net: unloaded on the spot (200), no restart of halod.
+    let (s, body) = call(&app, "POST", "/halo/models/yolov8s_pose/unload").await;
+    assert_eq!(s, StatusCode::OK);
+    let r: ActionResponse = serde_json::from_value(body).unwrap();
+    assert!(r.ok && !r.restarting, "{r:?}");
+    assert_eq!(r.model.unwrap().state, ModelState::Unloaded);
 }
 
 #[tokio::test]

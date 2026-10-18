@@ -9,9 +9,10 @@
 //!   otherwise it is the last message's text with its words reversed. Streamed
 //!   word by word, 5 ms per word. Tokens = words + 3 per message; context 2048.
 //! - VLM: frame shape 512×288×3 (w×h, as Qwen3-VL-2B on the 10H); with frames the reply is `"fake image WxH"`.
-//! - Nets: chosen by HEF file name (`yolo*` detect, `scrfd*` faces, `arcface*`
-//!   embedding, anything else ImageNet classify), fixed outputs in the real
-//!   output layouts (see [`crate::Tensor`]).
+//! - Nets: chosen by HEF file name (`*pose*` YOLOv8 pose, other `yolo*`
+//!   detect, `scrfd*` faces, `arcface*` embedding, anything else ImageNet
+//!   classify), fixed outputs in the real output layouts (see
+//!   [`crate::Tensor`]).
 //!
 //! `HALO_FAKE_DELAY_MS` adds that many ms per ASR window, per generated word
 //! and per net inference.
@@ -277,6 +278,7 @@ pub enum FakeNetKind {
     Faces,
     Embed,
     Classify,
+    Pose,
 }
 
 pub struct FakeNet {
@@ -290,7 +292,9 @@ impl FakeNet {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let kind = if name.contains("yolo") {
+        let kind = if name.contains("pose") {
+            FakeNetKind::Pose
+        } else if name.contains("yolo") {
             FakeNetKind::Detect
         } else if name.contains("scrfd") {
             FakeNetKind::Faces
@@ -315,7 +319,7 @@ pub const FAKE_TOP_CLASS: u32 = 281;
 impl Net for FakeNet {
     fn input_shape(&self) -> (u32, u32, u32) {
         match self.kind {
-            FakeNetKind::Detect | FakeNetKind::Faces => (640, 640, 3),
+            FakeNetKind::Detect | FakeNetKind::Faces | FakeNetKind::Pose => (640, 640, 3),
             FakeNetKind::Embed => (112, 112, 3),
             FakeNetKind::Classify => (224, 224, 3),
         }
@@ -335,6 +339,7 @@ impl Net for FakeNet {
         Ok(match self.kind {
             FakeNetKind::Detect => vec![fake_nms()],
             FakeNetKind::Faces => fake_scrfd(h, w),
+            FakeNetKind::Pose => fake_yolov8_pose(h, w),
             FakeNetKind::Embed => vec![Tensor {
                 name: "fake/fc1".into(),
                 shape: vec![1, 512],
@@ -395,6 +400,77 @@ fn fake_scrfd(h: u32, w: u32) -> Vec<Tensor> {
             kps[cell * 20..cell * 20 + 10].copy_from_slice(&[-0.8, -0.8, 0.8, -0.8, 0.0, 0.0, -0.6, 1.0, 0.6, 1.0]);
         }
         for (name, data, c) in [("score", score, 2), ("bbox", bbox, 8), ("kps", kps, 20)] {
+            out.push(Tensor {
+                name: format!("fake/{name}_{stride}"),
+                shape: vec![gh, gw, c],
+                data,
+            });
+        }
+    }
+    out
+}
+
+/// Stride and grid cell (row, col) of the single fake person.
+pub const FAKE_POSE: (u32, u32, u32) = (32, 10, 10);
+/// Its score, already a probability like the real score heads.
+pub const FAKE_POSE_SCORE: f32 = 0.85;
+/// Its box distances (left, top, right, bottom) from the cell centre, in
+/// strides: a box of 272..400 × 176..464 net-input pixels.
+pub const FAKE_POSE_BOX: [u32; 4] = [2, 5, 2, 4];
+/// Its 17 keypoints in net-input pixels, a person standing upright and
+/// facing the camera (so their left is on the image's right).
+pub const FAKE_POSE_KEYPOINTS: [[f32; 2]; 17] = [
+    [336.0, 200.0],
+    [344.0, 192.0],
+    [328.0, 192.0],
+    [352.0, 196.0],
+    [320.0, 196.0],
+    [368.0, 240.0],
+    [304.0, 240.0],
+    [384.0, 288.0],
+    [288.0, 288.0],
+    [388.0, 332.0],
+    [284.0, 332.0],
+    [356.0, 336.0],
+    [316.0, 336.0],
+    [360.0, 400.0],
+    [312.0, 400.0],
+    [364.0, 456.0],
+    [308.0, 456.0],
+];
+/// Keypoints the fake person hides (visibility logit -4 instead of 4): the
+/// ears.
+pub const FAKE_POSE_HIDDEN: [usize; 2] = [3, 4];
+
+/// YOLOv8 pose heads for strides 8/16/32, NHWC: box `[h,w,64]` (4 sides ×
+/// 16 DFL logits), person score `[h,w,1]` and keypoints `[h,w,51]` (17 × raw
+/// x, y and visibility logit). One person at [`FAKE_POSE`]: each side's
+/// logits peak at its distance, keypoints are stored as the decoder expects
+/// them (`(2 * raw - 0.5) * stride` from the cell centre).
+fn fake_yolov8_pose(h: u32, w: u32) -> Vec<Tensor> {
+    let mut out = Vec::new();
+    for stride in [8u32, 16, 32] {
+        let (gh, gw) = (h / stride, w / stride);
+        let cells = (gh * gw) as usize;
+        let mut bbox = vec![0.0; cells * 64];
+        let mut score = vec![0.0; cells];
+        let mut kpts = vec![0.0; cells * 51];
+        let (fs, row, col) = FAKE_POSE;
+        if stride == fs {
+            let cell = (row * gw + col) as usize;
+            score[cell] = FAKE_POSE_SCORE;
+            for (side, bin) in FAKE_POSE_BOX.into_iter().enumerate() {
+                bbox[cell * 64 + side * 16 + bin as usize] = 30.0;
+            }
+            let s = stride as f32;
+            let (cx, cy) = ((col as f32 + 0.5) * s, (row as f32 + 0.5) * s);
+            for (j, [x, y]) in FAKE_POSE_KEYPOINTS.into_iter().enumerate() {
+                let visibility = if FAKE_POSE_HIDDEN.contains(&j) { -4.0 } else { 4.0 };
+                let k = cell * 51 + j * 3;
+                kpts[k..k + 3].copy_from_slice(&[((x - cx) / s + 0.5) / 2.0, ((y - cy) / s + 0.5) / 2.0, visibility]);
+            }
+        }
+        for (name, data, c) in [("bbox", bbox, 64), ("score", score, 1), ("kpts", kpts, 51)] {
             out.push(Tensor {
                 name: format!("fake/{name}_{stride}"),
                 shape: vec![gh, gw, c],
@@ -582,6 +658,17 @@ mod tests {
 
         let mut faces = FakeNet::for_hef(Path::new("scrfd_10g.hef"));
         assert_eq!(faces.infer(&ok).unwrap().len(), 9);
+        let mut pose = FakeNet::for_hef(Path::new("/m/yolov8s_pose.hef"));
+        assert_eq!(pose.kind, FakeNetKind::Pose);
+        let heads = pose.infer(&ok).unwrap();
+        let shapes: Vec<&[u32]> = heads.iter().map(|t| t.shape.as_slice()).collect();
+        assert_eq!(shapes[..3], [&[80, 80, 64][..], &[80, 80, 1], &[80, 80, 51]]);
+        assert_eq!(shapes[8], &[20, 20, 51]);
+        assert!(
+            heads
+                .iter()
+                .all(|t| t.data.len() == t.shape.iter().product::<u32>() as usize)
+        );
         assert_eq!(
             FakeNet::for_hef(Path::new("arcface_mobilefacenet.hef")).input_shape(),
             (112, 112, 3)

@@ -11,6 +11,7 @@ pub enum ModelKind {
     Face,
     Embed,
     Classify,
+    Pose,
 }
 
 impl ModelKind {
@@ -23,6 +24,7 @@ impl ModelKind {
             Self::Face => "face",
             Self::Embed => "embed",
             Self::Classify => "classify",
+            Self::Pose => "pose",
         }
     }
 
@@ -38,7 +40,10 @@ impl ModelKind {
 
     /// Classic vision nets opened through the InferModel API.
     pub fn is_vision_net(self) -> bool {
-        matches!(self, Self::Detect | Self::Face | Self::Embed | Self::Classify)
+        matches!(
+            self,
+            Self::Detect | Self::Face | Self::Embed | Self::Classify | Self::Pose
+        )
     }
 }
 

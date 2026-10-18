@@ -19,7 +19,7 @@ crates/halo-proto    serde types shared by server and client, no I/O
 crates/halo-hailo    backend traits, a deterministic fake backend (default) and the HailoRT
                      backend (feature "hailo": a C++ shim in cpp/ over the HailoRT C++ API)
 crates/halo-vision   pure-Rust pre/post-processing: letterbox, resize, NMS parsing, SCRFD
-                     decoding, face alignment, top-k, COCO and ImageNet labels
+                     and YOLOv8 pose decoding, face alignment, top-k, COCO and ImageNet labels
 crates/halod         the server (tokio + axum)
 crates/halo          the client (tokio + reqwest + ratatui + crossterm)
 deploy/halod.service systemd user unit
@@ -91,6 +91,9 @@ prompt rendering and token counting live in Rust:
   as in Hailo's VLM example. Frames are scaled to cover the model's frame size and
   center-cropped, not stretched.
 - Whisper audio is cut into chunks of at most 6 s (§6).
+- Vision nets get every output as FLOAT32, so HailoRT dequantizes the HEF's UINT8 and UINT16
+  outputs alike (YOLOv8 pose keypoints are UINT16); NMS outputs come as
+  `HAILO_NMS_BY_CLASS`.
 
 **Fake backend.** Deterministic and fast. ASR returns `"fake segment N"` for every 10 s window
 that is not silent; the LLM streams the last message's words reversed (or a `<tool_call>` to the
@@ -101,9 +104,10 @@ return fixed tensors in the real output layouts. `HALO_FAKE_DELAY_MS` slows ever
 ## 3. Model manager
 
 The catalog comes from the server config (`$XDG_CONFIG_HOME/halod/config.json`; README lists
-every key). Kinds: `asr`, `llm`, `vlm`, `detect`, `face`, `embed`, `classify`. The seed catalog
-has Whisper Small/Base/Tiny, Qwen3-VL-2B (the default for every chat and image request),
-Qwen3-1.7B (by name only), YOLOv8n, YOLOv11s, SCRFD-10G and ArcFace MobileFaceNet. Relative
+every key). Kinds: `asr`, `llm`, `vlm`, `detect`, `pose`, `face`, `embed`, `classify`. The seed
+catalog has Whisper Small/Base/Tiny, Qwen3-VL-2B (the default for every chat and image request),
+Qwen3-1.7B (by name only), YOLOv8n, YOLOv11s, YOLOv8s-pose, YOLOv8m-pose, SCRFD-10G and ArcFace
+MobileFaceNet. The model zoo has no smaller pose net for the 10H. Relative
 `hef` paths resolve against `models_dir`, which is also where `pull` downloads.
 
 Model states: `absent` (no file), `downloading`, `unloaded`, `loading`, `ready`, `busy`,
@@ -204,6 +208,11 @@ or multipart `image`. Inputs are letterboxed to the net; results are in original
 
 - `POST /halo/vision/detect` → `{"model","width","height","ms","detections":[{"label",
   "class_id","score","box":[x1,y1,x2,y2]}]}` (COCO labels, on-chip NMS).
+- `POST /halo/vision/pose` → `{"model","width","height","ms","poses":[{"score","box",
+  "keypoints":[[x,y,score]×17]}]}` (COCO keypoints, nose to right ankle). The YOLOv8 pose HEFs
+  have no on-chip NMS: halod decodes their nine heads on the host as Hailo's model zoo does
+  (DFL boxes, keypoints as `(2·raw − 0.5)·stride` from the cell centre, visibility through a
+  sigmoid), then applies NMS at IoU 0.7. Default threshold 0.5.
 - `POST /halo/vision/faces` → `{"faces":[{"score","box","landmarks":[[x,y]×5]}]}` (SCRFD).
 - `POST /halo/vision/embed` → `{"embedding":[512 floats, L2-normalized]}`. A full image is
   reduced to its largest face, aligned to 112×112.
@@ -313,15 +322,17 @@ the device may refuse to open for a while (once, several minutes), hence the pat
 | Whisper-Small | 3.0–3.4 s | | 0.39–0.47 × real time | ~240 MB |
 | Whisper-Base, Whisper-Tiny | 1–2 s | | | |
 | YOLO, SCRFD, ArcFace | < 0.5 s | | | |
+| YOLOv8s-pose, YOLOv8m-pose | 0.7–0.8 s | | | |
 
 Whisper real-time factors on 5 minutes of French speech with 6 s chunks: Tiny 0.16, Base 0.14,
 Small 0.42. On a 1 h recording Whisper-Small ran at 0.46 × real time with the chip at 78–81 °C.
 For French, Small is readable, Base drops content and Tiny is garbled.
 
 Vision nets, frames per second with `hailortcli run2` on the same Gen2 x1 link: ArcFace
-MobileFaceNet ~2990, ResNet-v1-18 ~1700, SCRFD-10G ~253, YOLOv8n ~228, YOLOv11s ~141. Several
-nets share the chip round-robin: two nets together run at ~70 % of their solo speed each, with
-a higher total.
+MobileFaceNet ~2990, ResNet-v1-18 ~1700, SCRFD-10G ~253, YOLOv8n ~228, YOLOv8s-pose ~149,
+YOLOv11s ~141. Several nets share the chip round-robin: two nets together run at ~70 % of their
+solo speed each, with a higher total. Through halod, one pose request (an 810×1080 photo) spends
+34–37 ms on the device with YOLOv8s-pose and 38–41 ms with YOLOv8m-pose.
 
 **Memory.** Weights live in the 10H's own 8 GB, so the host side stays small: halod idles at ~20
 MB and at ~45–65 MB with models loaded. Loading peaks higher. LLM/VLM HEFs are streamed to the
@@ -370,7 +381,8 @@ live request, the newest log lines, a status line and key hints. It renders only
 `/halo/events` and reconnects every 0.5 s while halod restarts. `Enter` opens the details of a
 model or request, which are built from memory and never cost a request.
 
-One-shot commands: `chat`, `see`, `transcribe`, `detect`, `models`, `pull`, `load`, `unload`.
+One-shot commands: `chat`, `see`, `transcribe`, `detect`, `pose`, `models`, `pull`, `load`,
+`unload`.
 `transcribe` converts each input locally with ffmpeg to 16 kHz mono WAV, uploads it, streams the
 segments, writes `<stem>.txt` and `<stem>.srt` next to the input and never overwrites without
 `--force`. An interrupted file keeps its partial transcript under

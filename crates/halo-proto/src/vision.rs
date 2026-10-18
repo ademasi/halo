@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// The four `/halo/vision/*` endpoints.
+/// The five `/halo/vision/*` endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VisionTask {
@@ -8,6 +8,7 @@ pub enum VisionTask {
     Faces,
     Embed,
     Classify,
+    Pose,
 }
 
 impl VisionTask {
@@ -17,6 +18,7 @@ impl VisionTask {
             Self::Faces => "faces",
             Self::Embed => "embed",
             Self::Classify => "classify",
+            Self::Pose => "pose",
         }
     }
 
@@ -27,6 +29,7 @@ impl VisionTask {
             Self::Faces => crate::ModelKind::Face,
             Self::Embed => crate::ModelKind::Embed,
             Self::Classify => crate::ModelKind::Classify,
+            Self::Pose => crate::ModelKind::Pose,
         }
     }
 }
@@ -104,6 +107,69 @@ pub struct ClassifyResponse {
     pub top: Vec<TopK>,
 }
 
+/// The 17 COCO body keypoints, in the order of [`Pose::keypoints`]. Left and
+/// right are the person's own.
+pub const POSE_KEYPOINTS: [&str; 17] = [
+    "nose",
+    "left_eye",
+    "right_eye",
+    "left_ear",
+    "right_ear",
+    "left_shoulder",
+    "right_shoulder",
+    "left_elbow",
+    "right_elbow",
+    "left_wrist",
+    "right_wrist",
+    "left_hip",
+    "right_hip",
+    "left_knee",
+    "right_knee",
+    "left_ankle",
+    "right_ankle",
+];
+
+/// Keypoint pairs joined when a skeleton is drawn (indices into
+/// [`POSE_KEYPOINTS`]): the `JOINT_PAIRS` of Hailo's model zoo and TAPPAS.
+pub const POSE_SKELETON: [(usize, usize); 16] = [
+    (0, 1),
+    (1, 3),
+    (0, 2),
+    (2, 4),
+    (5, 6),
+    (5, 7),
+    (7, 9),
+    (6, 8),
+    (8, 10),
+    (5, 11),
+    (6, 12),
+    (11, 12),
+    (11, 13),
+    (12, 14),
+    (13, 15),
+    (14, 16),
+];
+
+/// One person. `keypoints` are `[x, y, score]` in original image pixels, in
+/// [`POSE_KEYPOINTS`] order; the score (0–1) says how likely the keypoint is
+/// visible, and a keypoint outside the image is clamped to its edge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pose {
+    pub score: f32,
+    #[serde(rename = "box")]
+    pub bbox: [f32; 4],
+    pub keypoints: [[f32; 3]; 17],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoseResponse {
+    pub model: String,
+    pub width: u32,
+    pub height: u32,
+    pub ms: f32,
+    pub poses: Vec<Pose>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +225,35 @@ mod tests {
         assert!(r.model.is_none() && r.threshold.is_none());
         round_trip(&r);
         assert_eq!(serde_json::to_value(VisionTask::Faces).unwrap(), "faces");
+    }
+
+    #[test]
+    fn pose_types() {
+        let mut keypoints = [[0.0; 3]; 17];
+        keypoints[16] = [5.0, 6.0, 0.25];
+        let r = PoseResponse {
+            model: "yolov8s_pose".into(),
+            width: 640,
+            height: 480,
+            ms: 9.5,
+            poses: vec![Pose {
+                score: 0.9,
+                bbox: [1.0, 2.0, 3.0, 4.0],
+                keypoints,
+            }],
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["poses"][0]["box"], serde_json::json!([1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(v["poses"][0]["keypoints"][16], serde_json::json!([5.0, 6.0, 0.25]));
+        round_trip(&r);
+        assert_eq!(serde_json::to_value(VisionTask::Pose).unwrap(), "pose");
+        assert_eq!(VisionTask::Pose.model_kind(), crate::ModelKind::Pose);
+        assert!(crate::ModelKind::Pose.is_vision_net() && !crate::ModelKind::Pose.is_genai());
+        // Every edge joins two different, existing keypoints, each pair once.
+        let mut seen = std::collections::HashSet::new();
+        for (a, b) in POSE_SKELETON {
+            assert!(a < POSE_KEYPOINTS.len() && b < POSE_KEYPOINTS.len() && a != b);
+            assert!(seen.insert((a.min(b), a.max(b))), "{a}-{b} twice");
+        }
     }
 }

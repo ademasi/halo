@@ -1,6 +1,6 @@
 //! The client against a small mock of halod.s wire formats: streamed
 //! chat chunks, streamed transcription segments (with a failure mid-stream
-//! to exercise resume), and detection. Independent of halod's progress.
+//! to exercise resume), detection and pose. Independent of halod's progress.
 
 use std::io::Cursor;
 use std::net::SocketAddr;
@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use halo::api::Client;
 use halo::commands::{self, ChatOpts, TranscribeOpts};
 use halo::out::Out;
-use halo_proto::{DetectResponse, Detection};
+use halo_proto::{DetectResponse, Detection, Pose, PoseResponse};
 use serde_json::{Value, json};
 
 /// Form fields and audio seconds of one transcription request.
@@ -95,12 +95,31 @@ async fn detect(Json(body): Json<Value>) -> Json<DetectResponse> {
     })
 }
 
+/// One person whose keypoints all sit at the centre, the left ear (3) hidden.
+async fn pose(Json(body): Json<Value>) -> Json<PoseResponse> {
+    assert!(body["image"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    let mut keypoints = [[16.0, 8.0, 0.9]; 17];
+    keypoints[3][2] = 0.1;
+    Json(PoseResponse {
+        model: body["model"].as_str().unwrap_or("yolov8s_pose").into(),
+        width: 32,
+        height: 16,
+        ms: 2.5,
+        poses: vec![Pose {
+            score: 0.75,
+            bbox: [4.0, 1.0, 28.0, 15.0],
+            keypoints,
+        }],
+    })
+}
+
 async fn serve() -> (Client, Arc<Mock>) {
     let mock = Arc::new(Mock::default());
     let app = Router::new()
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/v1/chat/completions", post(chat))
         .route("/halo/vision/detect", post(detect))
+        .route("/halo/vision/pose", post(pose))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -270,6 +289,45 @@ async fn detect_table_and_json() {
     let v: Value = serde_json::from_str(&out.stdout_text()).unwrap();
     assert_eq!(v["detections"][0]["label"], "cat");
     assert!(dst.exists());
+}
+
+#[tokio::test]
+async fn pose_table_and_json() {
+    let (client, _) = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("x.png");
+    image::RgbImage::new(32, 16).save(&img).unwrap();
+    let mut out = Out::capture(false);
+    commands::pose(&client, &img, None, Some(0.5), None, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout_text(),
+        "score     x1    y1    x2    y2  keypoints\n 0.75      4     1    28    15  16/17\n"
+    );
+    assert_eq!(out.stderr_text(), "✓ 1 person · yolov8s_pose · 32×16 · 2.5 ms\n");
+
+    // --save: the annotated copy, named on the ✓ line.
+    let dst = dir.path().join("x.pose.png");
+    let mut out = Out::capture(false);
+    commands::pose(&client, &img, Some("yolov8m_pose".into()), None, Some(&dst), &mut out)
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stderr_text(),
+        format!("✓ 1 person · yolov8m_pose · 32×16 · 2.5 ms → {}\n", dst.display())
+    );
+    let saved = image::open(&dst).unwrap().to_rgb8();
+    assert_eq!(saved.width(), 32, "the stats strip only adds rows");
+    assert!(saved.height() > 16);
+    assert_ne!(saved.get_pixel(4, 10), &image::Rgb([0, 0, 0]), "the box's left edge");
+    assert_ne!(saved.get_pixel(16, 8), &image::Rgb([0, 0, 0]), "the keypoints' dot");
+
+    let mut out = Out::capture(true);
+    commands::pose(&client, &img, None, None, None, &mut out).await.unwrap();
+    let v: Value = serde_json::from_str(&out.stdout_text()).unwrap();
+    assert_eq!(v["poses"][0]["keypoints"].as_array().unwrap().len(), 17);
+    assert_eq!(out.stderr_text(), "");
 }
 
 #[tokio::test]

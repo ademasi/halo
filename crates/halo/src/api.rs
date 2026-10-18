@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use halo_proto::{ActionResponse, DetectResponse, Event, Segment, Status, TranscriptionResponse, VisionRequest};
+use halo_proto::{
+    ActionResponse, DetectResponse, Event, PoseResponse, Segment, Status, TranscriptionResponse, VisionRequest,
+};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Body, Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
@@ -209,6 +211,11 @@ impl Client {
 
     pub async fn detect(&self, req: &VisionRequest) -> anyhow::Result<DetectResponse> {
         let req = self.request(Method::POST, "/halo/vision/detect").json(req);
+        json(self.send(req).await?).await
+    }
+
+    pub async fn pose(&self, req: &VisionRequest) -> anyhow::Result<PoseResponse> {
+        let req = self.request(Method::POST, "/halo/vision/pose").json(req);
         json(self.send(req).await?).await
     }
 

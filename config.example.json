@@ -70,6 +70,20 @@
       "host_mb": 107
     },
     {
+      "id": "yolov8s_pose",
+      "kind": "pose",
+      "hef": "yolov8s_pose.hef",
+      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/yolov8s_pose.hef",
+      "host_mb": 114
+    },
+    {
+      "id": "yolov8m_pose",
+      "kind": "pose",
+      "hef": "yolov8m_pose.hef",
+      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/yolov8m_pose.hef",
+      "host_mb": 129
+    },
+    {
       "id": "scrfd_10g",
       "kind": "face",
       "hef": "scrfd_10g.hef",

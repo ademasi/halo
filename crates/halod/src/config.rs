@@ -125,6 +125,8 @@ fn seed_catalog() -> Vec<ModelSpec> {
     let zoo = [
         ("yolov11s", Detect, 116),
         ("yolov8n", Detect, 107),
+        ("yolov8s_pose", Pose, 114),
+        ("yolov8m_pose", Pose, 129),
         ("scrfd_10g", Face, 105),
         ("arcface_mobilefacenet", Embed, 103),
     ];
@@ -271,6 +273,8 @@ mod tests {
                 "qwen3-1.7b",
                 "yolov11s",
                 "yolov8n",
+                "yolov8s_pose",
+                "yolov8m_pose",
                 "scrfd_10g",
                 "arcface_mobilefacenet",
             ]

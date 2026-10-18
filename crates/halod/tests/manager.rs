@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use halo_hailo::{Error, Finish};
-use halo_proto::{ModelState, RequestState};
+use halo_proto::{ModelKind, ModelState, RequestState, VisionTask};
 use halod::Config;
+use halod::config::ModelSpec;
 use halod::manager::{JobEvent, JobOutput, ManagerError, Options};
 use manager_common::*;
 
@@ -253,6 +254,68 @@ async fn ram_guard_unloads_idle_vision_nets_lru_never_genai_then_refuses() {
     assert!(err.to_string().contains("300 MB must stay free"), "{err}");
     assert_eq!(state_of(&m, "a"), ModelState::Ready);
     busy.finish().await.unwrap();
+}
+
+/// `llm_config(&["a"])` plus a pose net `pose1` (100 MB like the others).
+fn with_pose_net() -> Config {
+    let mut cfg = llm_config(&["a"]);
+    cfg.models.push(ModelSpec {
+        host_mb: Some(100),
+        device_mb: Some(1000),
+        ..ModelSpec::new("pose1", ModelKind::Pose, "pose1.hef")
+    });
+    cfg
+}
+
+#[tokio::test]
+async fn pose_nets_serve_then_unload_when_idle_or_short_of_ram_like_detectors() {
+    let mut cfg = with_pose_net();
+    cfg.vision_idle_unload_s = 1;
+    let (m, _) = manager(cfg, Arc::new(TestDevice::default()), test_options());
+    m.start();
+    let job = halod::manager::Job::Vision {
+        task: VisionTask::Pose,
+        image: image::RgbImage::new(64, 48),
+        threshold: None,
+        top_k: None,
+    };
+    let out = m
+        .submit("pose1", job, "t".into())
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    let JobOutput::Vision(v) = out else { panic!("{out:?}") };
+    assert_eq!(v["poses"].as_array().map(Vec::len), Some(1), "{v}");
+    assert!(m.submit("pose1", detect(), "t".into()).await.is_err(), "not a detector");
+    wait_for("the pose net's idle unload", LONG, || {
+        state_of(&m, "pose1") == ModelState::Unloaded
+    })
+    .await;
+
+    // Every open net takes 350 MB of 1000: the idle pose net, least recently
+    // used, makes room for a third.
+    let device = Arc::new(TestDevice::default());
+    let live = device.live.clone();
+    let mut opts = test_options();
+    opts.ram_guard = true;
+    opts.meminfo = Arc::new(move || {
+        (
+            1000u64.saturating_sub(350 * live.load(Ordering::SeqCst).max(0) as u64),
+            8000,
+        )
+    });
+    let mut cfg = with_pose_net();
+    cfg.min_free_mb = 300;
+    let (m, _) = manager(cfg, device, opts);
+    m.load("pose1").await.unwrap();
+    // Loads stamp `last_used` in ms; keep the two apart.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    m.load("yolo1").await.unwrap();
+    m.load("yolo2").await.unwrap();
+    assert_eq!(state_of(&m, "pose1"), ModelState::Unloaded);
+    assert_eq!(state_of(&m, "yolo1"), ModelState::Ready);
 }
 
 #[tokio::test]

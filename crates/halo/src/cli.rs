@@ -95,6 +95,26 @@ pub enum Command {
         #[arg(short, long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
+    /// Find people and their body keypoints in an image: score, box and the
+    /// 17 COCO keypoints per person.
+    Pose {
+        image: PathBuf,
+        /// Pose model [default: the first pose model of the catalog]
+        #[arg(long)]
+        model: Option<String>,
+        /// Minimum person score, 0–1.
+        #[arg(long)]
+        threshold: Option<f32>,
+        /// Also write the image with each person drawn on (box, score,
+        /// skeleton and keypoints, and a stats line) to <stem>.pose.jpg next
+        /// to it (.png unless JPEG).
+        #[arg(short, long)]
+        save: bool,
+        /// Where --save writes, implying it; the format follows the
+        /// extension (jpg, png, webp).
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
     /// List models and their state.
     Models {
         /// One `id<TAB>kind` per line, for shell completion.
@@ -148,6 +168,26 @@ mod tests {
             Some(Command::Detect {
                 save: false,
                 output: Some(_),
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["halo", "pose", "run.jpg", "--model", "yolov8m_pose", "-s"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Pose {
+                save: true,
+                output: None,
+                ref model,
+                ..
+            }) if model.as_deref() == Some("yolov8m_pose")
+        ));
+        let cli = Cli::try_parse_from(["halo", "pose", "run.jpg", "-o", "out.png", "--threshold", "0.6"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Pose {
+                save: false,
+                output: Some(_),
+                threshold: Some(_),
                 ..
             })
         ));

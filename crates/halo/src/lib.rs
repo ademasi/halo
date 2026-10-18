@@ -102,8 +102,18 @@ pub async fn run<O: Write, E: Write>(cli: Cli, out: &mut Out<O, E>) -> anyhow::R
             save,
             output,
         } => {
-            let dst = output.or_else(|| save.then(|| annotate::default_path(&image)));
+            let dst = output.or_else(|| save.then(|| annotate::default_path(&image, "detect")));
             commands::detect(&client, &image, model, threshold, dst.as_deref(), out).await
+        }
+        Command::Pose {
+            image,
+            model,
+            threshold,
+            save,
+            output,
+        } => {
+            let dst = output.or_else(|| save.then(|| annotate::default_path(&image, "pose")));
+            commands::pose(&client, &image, model, threshold, dst.as_deref(), out).await
         }
         Command::Models { ids: true } => {
             // Fail fast: a shell is waiting on the completion.

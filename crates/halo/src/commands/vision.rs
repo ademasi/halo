@@ -1,12 +1,13 @@
-//! `halo detect <image>`: a label/score/box table, and with `--save` the
-//! image with the boxes drawn on.
+//! `halo detect <image>` and `halo pose <image>`: a table of what was found
+//! (label/score/box, or score/box/keypoints per person), and with `--save`
+//! the image with it drawn on.
 
 use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
 use base64::Engine;
-use halo_proto::{DetectResponse, VisionRequest};
+use halo_proto::{DetectResponse, PoseResponse, VisionRequest};
 
 use crate::annotate;
 use crate::api::Client;
@@ -34,6 +35,15 @@ pub fn data_uri(path: &Path) -> anyhow::Result<String> {
     Ok(format!("data:{mime};base64,{b64}"))
 }
 
+fn request(image: &Path, model: Option<String>, threshold: Option<f32>) -> anyhow::Result<VisionRequest> {
+    Ok(VisionRequest {
+        model,
+        image: data_uri(image)?,
+        threshold,
+        top_k: None,
+    })
+}
+
 pub async fn detect<O: Write, E: Write>(
     client: &Client,
     image: &Path,
@@ -42,13 +52,7 @@ pub async fn detect<O: Write, E: Write>(
     save: Option<&Path>,
     out: &mut Out<O, E>,
 ) -> anyhow::Result<()> {
-    let req = VisionRequest {
-        model,
-        image: data_uri(image)?,
-        threshold,
-        top_k: None,
-    };
-    let r = client.detect(&req).await?;
+    let r = client.detect(&request(image, model, threshold)?).await?;
     if out.json {
         out.result(&serde_json::to_string_pretty(&r)?);
     } else {
@@ -70,6 +74,66 @@ pub async fn detect<O: Write, E: Write>(
         r.model, r.width, r.height, r.ms
     ));
     Ok(())
+}
+
+pub async fn pose<O: Write, E: Write>(
+    client: &Client,
+    image: &Path,
+    model: Option<String>,
+    threshold: Option<f32>,
+    save: Option<&Path>,
+    out: &mut Out<O, E>,
+) -> anyhow::Result<()> {
+    let r = client.pose(&request(image, model, threshold)?).await?;
+    if out.json {
+        out.result(&serde_json::to_string_pretty(&r)?);
+    } else {
+        for line in pose_table(&r) {
+            out.result(&line);
+        }
+    }
+    if let Some(dst) = save {
+        annotate::save(image, &r, dst)?;
+    }
+    if out.json {
+        return Ok(());
+    }
+    let n = r.poses.len();
+    let who = if n == 1 { "person" } else { "people" };
+    let saved = save.map(|p| format!(" → {}", p.display())).unwrap_or_default();
+    out.ok(&format!(
+        "{n} {who} · {} · {}×{} · {:.1} ms{saved}",
+        r.model, r.width, r.height, r.ms
+    ));
+    Ok(())
+}
+
+/// Header plus one row per person: score, box in image pixels and how many
+/// of the keypoints are visible (score at least
+/// [`annotate::KEYPOINT_MIN_SCORE`], the ones `--save` draws). Empty when
+/// there is nobody; `--json` has every keypoint.
+pub fn pose_table(r: &PoseResponse) -> Vec<String> {
+    if r.poses.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "{:>5}  {:>5} {:>5} {:>5} {:>5}  keypoints",
+        "score", "x1", "y1", "x2", "y2"
+    )];
+    for p in &r.poses {
+        let [x1, y1, x2, y2] = p.bbox.map(|v| v.round() as i64);
+        let seen = p
+            .keypoints
+            .iter()
+            .filter(|k| k[2] >= annotate::KEYPOINT_MIN_SCORE)
+            .count();
+        lines.push(format!(
+            "{:>5.2}  {x1:>5} {y1:>5} {x2:>5} {y2:>5}  {seen}/{}",
+            p.score,
+            p.keypoints.len()
+        ));
+    }
+    lines
 }
 
 /// Header plus one row per detection; boxes in image pixels. Empty when
@@ -95,7 +159,7 @@ pub fn detect_table(r: &DetectResponse) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use halo_proto::Detection;
+    use halo_proto::{Detection, Pose};
 
     use super::*;
 
@@ -129,6 +193,33 @@ mod tests {
                 "cat      0.50      0     0   639   479",
             ]
         );
+    }
+
+    #[test]
+    fn pose_rows() {
+        let mut keypoints = [[1.0, 2.0, 0.9]; 17];
+        keypoints[0][2] = 0.49;
+        keypoints[16][2] = 0.5;
+        let mut r = PoseResponse {
+            model: "yolov8s_pose".into(),
+            width: 640,
+            height: 480,
+            ms: 9.0,
+            poses: vec![Pose {
+                score: 0.876,
+                bbox: [12.4, 34.0, 200.0, 460.6],
+                keypoints,
+            }],
+        };
+        assert_eq!(
+            pose_table(&r),
+            [
+                "score     x1    y1    x2    y2  keypoints",
+                " 0.88     12    34   200   461  16/17",
+            ]
+        );
+        r.poses.clear();
+        assert!(pose_table(&r).is_empty());
     }
 
     #[test]

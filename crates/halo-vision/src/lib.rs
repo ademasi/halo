@@ -1,18 +1,23 @@
 //! Image pre/post-processing for `/halo/vision/*` and the VLM: decoding,
-//! letterboxing, Hailo NMS parsing, SCRFD decoding, face alignment, top-k.
-//! No device access; [`run`] drives a [`Net`] through one task.
+//! letterboxing, Hailo NMS parsing, SCRFD and YOLOv8 pose decoding, face
+//! alignment, top-k. No device access; [`run`] drives a [`Net`] through one
+//! task.
 
 mod classify;
 mod detect;
 mod faces;
 mod img;
 mod labels;
+mod pose;
 mod resize;
 
 use std::time::Instant;
 
 use halo_hailo::{Net, Result};
-use halo_proto::{ClassifyResponse, DetectResponse, Detection, EmbedResponse, Face, FacesResponse, TopK, VisionTask};
+use halo_proto::{
+    ClassifyResponse, DetectResponse, Detection, EmbedResponse, Face, FacesResponse, Pose, PoseResponse, TopK,
+    VisionTask,
+};
 use image::RgbImage;
 
 pub use classify::{l2_normalize, softmax_top_k};
@@ -23,10 +28,15 @@ pub use img::{
     vlm_frame,
 };
 pub use labels::{COCO_LABELS, coco_label, imagenet_label};
+pub use pose::{DFL_BINS, KEYPOINTS, RawPose, decode_yolov8_pose};
 
 pub const DEFAULT_DETECT_THRESHOLD: f32 = 0.25;
 pub const DEFAULT_FACE_THRESHOLD: f32 = 0.5;
 pub const FACE_NMS_IOU: f32 = 0.4;
+/// Hailo's model zoo draws people from 0.5 (TAPPAS from 0.6).
+pub const DEFAULT_POSE_THRESHOLD: f32 = 0.5;
+/// The model zoo's and TAPPAS' NMS IoU for YOLOv8 pose (and Ultralytics').
+pub const POSE_NMS_IOU: f32 = 0.7;
 pub const DEFAULT_TOP_K: u32 = 5;
 /// Classifiers see the central 87.5 % of the image (224 of 256).
 pub const IMAGENET_CROP: f32 = 0.875;
@@ -40,7 +50,8 @@ pub enum VisionError {
 }
 
 /// Run one vision task on `net` and return the endpoint's JSON response
-/// (`DetectResponse`, `FacesResponse`, `EmbedResponse` or `ClassifyResponse`).
+/// (`DetectResponse`, `FacesResponse`, `EmbedResponse`, `ClassifyResponse` or
+/// `PoseResponse`).
 /// `img` is the original image; results are in its pixel coordinates. For
 /// `Embed`, `img` must already be a face crop (ideally [`align_face`]'s
 /// [`FACE_CROP`]² output; anything else is stretched to the net input).
@@ -137,6 +148,32 @@ pub fn run(
                 .collect();
             serde_json::to_value(ClassifyResponse { model, ms, top })
         }
+        VisionTask::Pose => {
+            let (input, lb) = letterbox(img, w, h);
+            let t0 = Instant::now();
+            let outputs = net.infer(&to_frame(input))?;
+            let ms = elapsed_ms(t0);
+            let threshold = threshold.unwrap_or(DEFAULT_POSE_THRESHOLD);
+            let poses = decode_yolov8_pose(&outputs, w, h, threshold, POSE_NMS_IOU)
+                .ok_or_else(|| runtime("pose net outputs are not YOLOv8 pose heads"))?
+                .into_iter()
+                .map(|p| Pose {
+                    score: p.score,
+                    bbox: lb.box_to_src(p.bbox),
+                    keypoints: p.keypoints.map(|[x, y, v]| {
+                        let (x, y) = lb.to_src(x, y);
+                        [x, y, v]
+                    }),
+                })
+                .collect();
+            serde_json::to_value(PoseResponse {
+                model,
+                width,
+                height,
+                ms,
+                poses,
+            })
+        }
     };
     value.map_err(|e| runtime(&e.to_string()))
 }
@@ -159,6 +196,7 @@ mod tests {
     use std::path::Path;
 
     use halo_hailo::fake::FakeNet;
+    use halo_hailo::fake::{FAKE_POSE_HIDDEN, FAKE_POSE_KEYPOINTS, FAKE_POSE_SCORE};
     use halo_proto::{ClassifyResponse, DetectResponse, EmbedResponse, FacesResponse};
 
     use super::*;
@@ -209,5 +247,39 @@ mod tests {
         let r: ClassifyResponse = serde_json::from_value(v).unwrap();
         assert_eq!(r.top.len(), 3);
         assert_eq!(r.top[0].class_id, halo_hailo::fake::FAKE_TOP_CLASS);
+    }
+
+    #[test]
+    fn fake_pose_end_to_end() {
+        let mut net = FakeNet::for_hef(Path::new("yolov8s_pose.hef"));
+        let v = run(&mut net, VisionTask::Pose, "yolov8s_pose", &photo(), None, None).unwrap();
+        let r: PoseResponse = serde_json::from_value(v).unwrap();
+        assert_eq!((r.model.as_str(), r.width, r.height), ("yolov8s_pose", 1280, 720));
+        assert_eq!(r.poses.len(), 1);
+        let p = &r.poses[0];
+        assert_eq!(p.score, FAKE_POSE_SCORE);
+        // 640x640 letterbox of 1280x720: scale 0.5, pad_y 140. The fake box
+        // 272..400 x 176..464 of the input → x 544..800, y 72..648.
+        let want = [544.0, 72.0, 800.0, 648.0];
+        assert!(
+            p.bbox.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01),
+            "{:?}",
+            p.bbox
+        );
+        for (j, (k, [x, y])) in p.keypoints.iter().zip(FAKE_POSE_KEYPOINTS).enumerate() {
+            assert!(
+                (k[0] - x * 2.0).abs() < 0.01 && (k[1] - (y - 140.0) * 2.0).abs() < 0.01,
+                "{j}: {k:?}"
+            );
+            let visible = !FAKE_POSE_HIDDEN.contains(&j);
+            assert_eq!(k[2] > 0.5, visible, "{j}: {k:?}");
+        }
+        // Above the fake person's score nobody is left.
+        let v = run(&mut net, VisionTask::Pose, "yolov8s_pose", &photo(), Some(0.9), None).unwrap();
+        assert_eq!(v["poses"], serde_json::json!([]));
+        // A net without pose heads is an error, not an empty answer.
+        let mut det = FakeNet::for_hef(Path::new("yolov8n.hef"));
+        let err = run(&mut det, VisionTask::Pose, "yolov8n", &photo(), None, None).unwrap_err();
+        assert!(err.to_string().contains("not YOLOv8 pose heads"), "{err}");
     }
 }

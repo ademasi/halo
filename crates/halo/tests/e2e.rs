@@ -278,3 +278,33 @@ async fn detect_prints_a_table() {
     let r: halo_proto::DetectResponse = serde_json::from_str(&out).unwrap();
     assert_eq!((r.width, r.height), (320, 240));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pose_prints_a_table_and_draws_the_people() {
+    let s = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let img: PathBuf = dir.path().join("crowd.png");
+    image::RgbImage::from_pixel(320, 240, image::Rgb([90, 120, 200]))
+        .save(&img)
+        .unwrap();
+    let (ok, out, err) = s.halo(&["pose", img.to_str().unwrap(), "-s"]).await;
+    assert!(ok, "{err}");
+    let saved = dir.path().join("crowd.pose.png");
+    assert!(
+        err.contains("1 person · yolov8s_pose · 320×240") && err.contains(saved.to_str().unwrap()),
+        "{err}"
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines.len() == 2 && lines[0].starts_with("score") && lines[1].ends_with("15/17"),
+        "{out}"
+    );
+    assert_eq!(image::open(&saved).unwrap().width(), 320);
+
+    let (ok, out, _) = s
+        .halo(&["--json", "pose", img.to_str().unwrap(), "--threshold", "0.9"])
+        .await;
+    assert!(ok);
+    let r: halo_proto::PoseResponse = serde_json::from_str(&out).unwrap();
+    assert_eq!((r.width, r.height, r.poses.len()), (320, 240, 0));
+}

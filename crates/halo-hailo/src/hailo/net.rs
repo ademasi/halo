@@ -192,9 +192,24 @@ mod tests {
         let dev = crate::open_hailo().unwrap();
         // (model, input shape, output shapes)
         type Case = (&'static str, (u32, u32, u32), &'static [&'static [u32]]);
-        let expect: [Case; 5] = [
+        // YOLOv8 pose heads per grid: DFL box (64), person score (1, UINT8)
+        // and keypoints (51, UINT16 in the HEF; dequantized like the rest).
+        const POSE: &[&[u32]] = &[
+            &[20, 20, 64],
+            &[20, 20, 1],
+            &[20, 20, 51],
+            &[40, 40, 64],
+            &[40, 40, 1],
+            &[40, 40, 51],
+            &[80, 80, 64],
+            &[80, 80, 1],
+            &[80, 80, 51],
+        ];
+        let expect: [Case; 7] = [
             ("yolov8n", (640, 640, 3), &[&[80, 100, 5]]),
             ("yolov11s", (640, 640, 3), &[&[80, 100, 5]]),
+            ("yolov8s_pose", (640, 640, 3), POSE),
+            ("yolov8m_pose", (640, 640, 3), POSE),
             ("arcface_mobilefacenet", (112, 112, 3), &[&[1, 512]]),
             ("resnet_v1_18", (224, 224, 3), &[&[1, 1000]]),
             (

@@ -3,8 +3,9 @@
 // A HaloNet is one HEF configured on the shared VDevice, with page-aligned
 // DMA buffers bound once at open. halo_net_infer copies the RGB frame in, runs
 // one frame through the scheduler and copies every output out as float32:
-//  - ordinary outputs are dequantized by HailoRT (format type FLOAT32), laid
-//    out as the HEF says (NHWC, or NC for vectors);
+//  - ordinary outputs are dequantized by HailoRT (format type FLOAT32, from
+//    the HEF's UINT8 or UINT16, e.g. YOLOv8 pose keypoints), laid out as the
+//    HEF says (NHWC, or NC for vectors);
 //  - NMS outputs use HAILO_FORMAT_ORDER_HAILO_NMS_BY_CLASS: for each class in
 //    order a float32 box count, then that many hailo_bbox_float32_t
 //    {y_min, x_min, y_max, x_max, score}, coordinates normalized to the input.
