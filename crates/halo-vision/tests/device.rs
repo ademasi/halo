@@ -1,14 +1,14 @@
 //! On-device checks for the vision pipeline, on the Hailo host:
 //! `HALO_DEVICE=1 cargo test --release -p halo-vision --features hailo --test device -- --ignored --nocapture`
-//! HEFs come from `$HALO_MODELS` (default `~/hailo/models`). Prints per-model latency, and
-//! detection throughput with one and several lanes.
+//! HEFs come from `$HALO_MODELS` (default `~/hailo/models`). Prints per-model latency,
+//! detection throughput with one and several lanes, and what the NMS settings cost.
 #![cfg(feature = "hailo")]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use halo_hailo::{Device, Net, NetOptions};
+use halo_hailo::{Device, Net, NetOptions, NmsOptions};
 use halo_proto::{
     ClassifyResponse, DetectResponse, EmbedResponse, Face, FacesResponse, POSE_KEYPOINTS, PoseResponse, VisionTask,
 };
@@ -300,7 +300,11 @@ fn lanes_pipeline_frames() {
         drop(net);
         for batch_size in [None, Some(2), Some(4)] {
             for lanes in [1, 2, 4, 6] {
-                let net = open_with(&dev, model, &NetOptions { batch_size });
+                let o = NetOptions {
+                    batch_size,
+                    ..NetOptions::default()
+                };
+                let net = open_with(&dev, model, &o);
                 let queue = net.device_queue();
                 let fps = lanes_fps(net, lanes, model, &img, &want);
                 println!(
@@ -309,5 +313,87 @@ fn lanes_pipeline_frames() {
                 );
             }
         }
+    }
+}
+
+/// Median of `n` detections of `img` (after one to warm up): the device
+/// time (`ms`, the time in `infer`) and the whole call.
+fn median_ms(net: &mut dyn Net, model: &str, img: &RgbImage, n: usize) -> (f64, f64) {
+    run(net, VisionTask::Detect, model, img, None, None).unwrap();
+    let (mut device, mut wall) = (Vec::new(), Vec::new());
+    for _ in 0..n {
+        let t0 = Instant::now();
+        let v = run(net, VisionTask::Detect, model, img, None, None).unwrap();
+        wall.push(t0.elapsed().as_secs_f64() * 1000.0);
+        device.push(v["ms"].as_f64().unwrap());
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    (median(&mut device), median(&mut wall))
+}
+
+/// What HailoRT's NMS settings cost (YOLOv11s): per setting, the median
+/// time of a detection with one lane on `bus.jpg` and on a blank frame (no
+/// candidate reaches NMS), the detections, and frames/s with several lanes
+/// for some. Checks that the score threshold is a floor under the request's
+/// and that the boxes per class size the output.
+#[test]
+#[ignore = "needs the Hailo device (HALO_DEVICE=1)"]
+fn nms_options_cost() {
+    let Some(dev) = device() else { return };
+    let model = "yolov11s";
+    let (bus, blank) = (
+        image("bus.jpg"),
+        RgbImage::from_pixel(640, 640, image::Rgb([114, 114, 114])),
+    );
+    let nms = |score: Option<f32>, max_boxes: Option<u32>| NmsOptions {
+        score_threshold: score,
+        max_boxes_per_class: max_boxes,
+        ..NmsOptions::default()
+    };
+    let settings = [
+        (nms(None, None), true),
+        (nms(Some(0.3), None), false),
+        (nms(Some(0.4), None), false),
+        (nms(Some(0.5), None), false),
+        (nms(None, Some(20)), false),
+        (nms(None, Some(10)), false),
+        (nms(Some(0.5), Some(10)), true),
+        (nms(Some(0.95), Some(1)), false),
+    ];
+    for (nms, lanes) in settings {
+        let o = NetOptions {
+            nms,
+            ..NetOptions::default()
+        };
+        let mut net = open_with(&dev, model, &o);
+        let floor = nms.score_threshold.unwrap_or(0.2);
+        let max_boxes = nms.max_boxes_per_class.unwrap_or(100);
+        let outputs = net
+            .infer(&halo_vision::to_frame(halo_vision::letterbox(&bus, 640, 640).0))
+            .unwrap();
+        assert_eq!(outputs[0].shape, [80, max_boxes, 5], "{nms:?}");
+        let low: DetectResponse =
+            serde_json::from_value(run(net.as_mut(), VisionTask::Detect, model, &bus, Some(0.05), None).unwrap())
+                .unwrap();
+        assert!(low.detections.iter().all(|d| d.score >= floor), "{nms:?}: {low:?}");
+        let (bus_ms, bus_wall) = median_ms(net.as_mut(), model, &bus, 40);
+        let (blank_ms, _) = median_ms(net.as_mut(), model, &blank, 40);
+        let found = summary(&run(net.as_mut(), VisionTask::Detect, model, &bus, None, None).unwrap());
+        let mut line = format!(
+            "nms {model} score {floor:<4} max/class {max_boxes:<3}: bus {bus_ms:5.2} ms (call {bus_wall:5.2}), \
+             blank {blank_ms:5.2} ms, {} found at 0.25, {} at 0.05",
+            found.len(),
+            low.detections.len()
+        );
+        if lanes {
+            for n in [2, 4] {
+                let net = open_with(&dev, model, &o);
+                line += &format!(", {n} lanes {:5.1} frames/s", lanes_fps(net, n, model, &bus, &found));
+            }
+        }
+        println!("{line}");
     }
 }

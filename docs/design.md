@@ -97,11 +97,17 @@ prompt rendering and token counting live in Rust:
 - Vision nets get every output as FLOAT32, so HailoRT dequantizes the HEF's UINT8 and UINT16
   outputs alike (YOLOv8 pose keypoints are UINT16); NMS outputs come as
   `HAILO_NMS_BY_CLASS`.
+- A detect HEF's NMS op (YOLOv8-Post-Process: decode the raw heads, then NMS) runs on the
+  10H's own CPU: `configure()` sends the stream settings to `hailort_server`, which builds the
+  pipeline there. `NetOptions::nms` sets its score threshold, IoU threshold and boxes per
+  class (the `nms_*` keys); unset, the HEF's apply. The classes filter mask is not sent over
+  hRPC in 5.4.0, so it is not offered.
 - A vision net is one configured InferModel shared by its lanes; each lane has its own DMA
-  buffers and bindings and is used by one thread. `ConfiguredInferModel::run` locks only to
-  wait for room in the net's queue and submit, then waits for its frame unlocked, so lanes on
-  several threads keep several frames in the chip (§6). `NetOptions::batch_size` goes to
-  `InferModel::set_batch_size`.
+  buffers and bindings and is used by one thread. A lane waits for room in the net's queue and
+  submits (`wait_for_async_ready`, `run_async`) under a mutex of the net, then waits for its
+  frame without it, so lanes on several threads keep several frames in the chip (§6). Not
+  through `ConfiguredInferModel::run`, which keeps the model's own mutex until its frame is
+  done. `NetOptions::batch_size` goes to `InferModel::set_batch_size`.
 
 **Fake backend.** Deterministic and fast. ASR returns `"fake segment N"` for every 10 s window
 that is not silent; the LLM streams the last message's words reversed (or a `<tool_call>` to the
@@ -220,7 +226,10 @@ models in Ollama's shape, the default chat model first.
 or multipart `image`. Inputs are letterboxed to the net; results are in original image pixels.
 
 - `POST /halo/vision/detect` → `{"model","width","height","ms","detections":[{"label",
-  "class_id","score","box":[x1,y1,x2,y2]}]}` (COCO labels, on-chip NMS).
+  "class_id","score","box":[x1,y1,x2,y2]}]}` (COCO labels; HailoRT decodes and runs NMS on the
+  10H). `threshold` (default 0.25) filters the boxes. The model's NMS score threshold
+  (`nms_score_threshold`, by default the HEF's 0.2) has already dropped everything under it, so
+  a lower `threshold` gets that floor.
 - `POST /halo/vision/pose` → `{"model","width","height","ms","poses":[{"score","box",
   "keypoints":[[x,y,score]×17]}]}` (COCO keypoints, nose to right ankle). The YOLOv8 pose HEFs
   have no on-chip NMS: halod decodes their nine heads on the host as Hailo's model zoo does
@@ -361,17 +370,58 @@ with YOLOv11s and a 640×360 JPEG, client on the LAN: 27 ms per request with one
 of it in `run`, 35.6 frames/s; 43.9 and 44.3 frames/s with 6 and 12 clients, which is 1/22 ms.
 Meanwhile `hailortcli monitor` showed the NNC ~17 % busy, and halod used ~7 ms of host CPU per
 frame (base64, JPEG decoding, letterbox, HTTP), well under one core. `run2`, which keeps the
-net's queue full, does ~141 frames/s with the same HEF. In HailoRT 5.4.0 `run` holds the
-configured model's lock only to wait for queue room and submit (`ConfiguredInferModelBase::run`;
-the hRPC client's `run_async` locks again around the request) and waits for its frame
-unlocked, so several threads, each with its own bindings, keep several frames in flight: the
-lanes of §3.
+net's queue full, does ~139 frames/s with the same HEF and a real frame. Lanes calling `run`
+from several threads did not help (without HTTP: 44.5 frames/s with 2 lanes, 44.9 with 4):
+in HailoRT 5.4.0 `ConfiguredInferModelBase::run` takes the model's `m_run_mutex` in a
+`unique_lock` that lives until it returns, so it waits for its frame holding the mutex and the
+lanes take turns. A lane that submits with `wait_for_async_ready` + `run_async` under halod's
+own mutex and waits for the job without it (§2) gives 79.5 frames/s with 2 lanes and 126.5 with
+4. Through halod: 134 frames/s with 6 clients and 122 with 12, from 46; one client still gets
+27 ms per request.
 
 The YOLO HEFs are multi-context (`hailortcli parse-hef`: YOLOv11s and YOLOv8m-pose 4 contexts,
 YOLOv8n 3; SCRFD-10G is single-context). With the default batch size HailoRT runs a
 multi-context net at batch 1, every frame through every context. With `set_batch_size(n)` the
 scheduler batches the frames waiting, up to n, per context (dynamic batches: fewer when fewer
-wait); that is the `batch_size` key.
+wait); that is the `batch_size` key. With frames queued, batches pay: `run2` does 188 frames/s
+with YOLOv11s at batch 2, 213 at 4 and 214 at 8 (139 at 1). Through halod at 12 clients,
+`batch_size` 4 gives 130 frames/s with 4 lanes and 177–181 with `concurrency` 8, which keeps
+more frames waiting; one client then spends ~1 ms more per frame in `infer`.
+
+**Where a detection's 21 ms go.** `hailortcli run2 --measure-latency --measure-overall-latency`
+sends one frame at a time and reports the NN core's time and the whole round trip (random
+input):
+
+| net | input | output | NN core | round trip |
+|---|---|---|---:|---:|
+| ArcFace MobileFaceNet | 112×112×3 | 512 B | 1.07 ms | 2.0–2.2 ms |
+| SCRFD-10G | 640×640×3 | 9 raw heads, no post-process | 7.4–7.6 ms | 18.7–19.0 ms |
+| YOLOv8s-pose | 640×640×3 | 9 raw heads, no post-process | 6.4 ms | 21.6–21.9 ms |
+| YOLOv8n | 640×640×3 | NMS op, 160 KB | 2.45 ms | 16.5–16.7 ms |
+| YOLOv11s | 640×640×3 | NMS op, 160 KB | 6.86 ms | 20.9–21.4 ms |
+
+Every 640×640 net spends 11–15.5 ms outside the NN core, a 112×112 one 1 ms: moving the 1.2 MB
+frame in (PCIe Gen2 x1, then `hailort_server`, whose dispatcher reads a request's input before
+it runs it) dominates, and it pipelines with other frames. The YOLO NMS op adds at most ~3 ms
+(YOLOs against SCRFD) on the 10H's CPU, and almost none of it depends on the image: random,
+gray and real frames all take 20.9–21.4 ms with YOLOv11s. Through halod (one lane, median time
+in `infer`, YOLOv11s):
+
+| NMS setting | `bus.jpg` | blank frame |
+|---|---:|---:|
+| the HEF's: score 0.2, 100 boxes per class | 21.6 ms | 21.4 ms |
+| score 0.3, 0.4 or 0.5 | 21.5–21.7 ms | 21.2–21.4 ms |
+| 20 or 10 boxes per class | 21.2 ms | 20.8–20.9 ms |
+| score 0.95, 1 box per class | 21.0 ms | 20.9 ms |
+
+The blank frame is uniform gray, with nothing to find. The score threshold changes nothing
+measurable; fewer boxes per class shrink the output (160 KB to 16–32 KB) and save ~0.4 ms,
+which did not show in frames/s over HTTP. In HailoRT's source the per-class cap applies after
+NMS and only sizes the output, the classes filter mask also only filters the output, and
+`HAILO_NMS_BY_SCORE` does the same work in another layout. A HEF compiled without the NMS op
+would send its raw heads instead, 1.2 MB of UINT8 per frame (4.8 MB as FLOAT32), as much as the
+input, to save at most those ~3 ms: YOLOv8s-pose, which has no NMS op, takes as long per frame
+as YOLOv11s.
 
 **Memory.** Weights live in the 10H's own 8 GB, so the host side stays small: halod idles at ~20
 MB and at ~45–65 MB with models loaded. Loading peaks higher. LLM/VLM HEFs are streamed to the

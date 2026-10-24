@@ -72,6 +72,18 @@ pub struct ModelSpec {
     /// it needs `concurrency` at least as high to have them queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<u16>,
+    /// Detect nets: HailoRT's NMS score threshold (0..=1). Candidates under
+    /// it never leave the NMS, so it is a floor under a request's
+    /// `threshold`. Default: the HEF's (0.2 for the model zoo YOLOs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nms_score_threshold: Option<f32>,
+    /// Detect nets: NMS IoU threshold (0..=1). Default: the HEF's (0.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nms_iou_threshold: Option<f32>,
+    /// Detect nets: boxes NMS keeps per class, best first. Default: the
+    /// HEF's (100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nms_max_boxes_per_class: Option<u32>,
     #[serde(default)]
     pub aliases: Vec<String>,
 }
@@ -96,6 +108,9 @@ impl ModelSpec {
             device_mb: None,
             concurrency: None,
             batch_size: None,
+            nms_score_threshold: None,
+            nms_iou_threshold: None,
+            nms_max_boxes_per_class: None,
             aliases: Vec::new(),
         }
     }
@@ -111,11 +126,27 @@ impl ModelSpec {
             .clamp(1, MAX_CONCURRENCY) as usize
     }
 
-    /// The HailoRT batch size to open a vision net with.
+    /// The HailoRT batch size and, for a detect net, the NMS settings to
+    /// open a vision net with. Values out of range keep the HEF's.
     pub fn net_options(&self) -> halo_hailo::NetOptions {
+        let unit = |t: Option<f32>| t.filter(|t| (0.0..=1.0).contains(t));
+        let nms = if self.kind == ModelKind::Detect {
+            halo_hailo::NmsOptions {
+                score_threshold: unit(self.nms_score_threshold),
+                iou_threshold: unit(self.nms_iou_threshold),
+                max_boxes_per_class: self.nms_max_boxes_per_class.filter(|&n| n > 0),
+            }
+        } else {
+            halo_hailo::NmsOptions::default()
+        };
         halo_hailo::NetOptions {
             batch_size: self.batch_size.filter(|&b| b > 0),
+            nms,
         }
+    }
+
+    fn has_nms_settings(&self) -> bool {
+        self.nms_score_threshold.is_some() || self.nms_iou_threshold.is_some() || self.nms_max_boxes_per_class.is_some()
     }
 }
 
@@ -241,6 +272,20 @@ impl Config {
         }
         for m in &self.models {
             let id = &m.id;
+            if m.kind != ModelKind::Detect && m.has_nms_settings() {
+                out.push(format!("{id}: the nms_* settings apply to detect nets only, ignored"));
+            }
+            for (key, t) in [
+                ("nms_score_threshold", m.nms_score_threshold),
+                ("nms_iou_threshold", m.nms_iou_threshold),
+            ] {
+                if let Some(t) = t.filter(|t| m.kind == ModelKind::Detect && !(0.0..=1.0).contains(t)) {
+                    out.push(format!("{id}: {key} {t} is outside 0..=1, using the HEF's"));
+                }
+            }
+            if m.kind == ModelKind::Detect && m.nms_max_boxes_per_class == Some(0) {
+                out.push(format!("{id}: nms_max_boxes_per_class 0 means the HEF's"));
+            }
             if !m.kind.is_vision_net() && (m.concurrency.is_some() || m.batch_size.is_some()) {
                 out.push(format!(
                     "{id}: concurrency and batch_size apply to vision nets only, ignored"
@@ -412,6 +457,50 @@ mod tests {
         // Unset, they stay out of a written config.
         let v = serde_json::to_value(&c.models[0]).unwrap();
         assert!(v.get("concurrency").is_none() && v.get("batch_size").is_none(), "{v}");
+    }
+
+    #[test]
+    fn nms_settings() {
+        let c: Config = serde_json::from_str(
+            r#"{"models":[
+                {"id":"d","kind":"detect","hef":"d.hef"},
+                {"id":"floor","kind":"detect","hef":"f.hef","nms_score_threshold":0.4,
+                 "nms_iou_threshold":0.5,"nms_max_boxes_per_class":20},
+                {"id":"bad","kind":"detect","hef":"b.hef","nms_score_threshold":1.5,
+                 "nms_iou_threshold":-0.1,"nms_max_boxes_per_class":0},
+                {"id":"p","kind":"pose","hef":"p.hef","nms_score_threshold":0.4}
+            ]}"#,
+        )
+        .unwrap();
+        let nms: Vec<halo_hailo::NmsOptions> = c.models.iter().map(|m| m.net_options().nms).collect();
+        let set = halo_hailo::NmsOptions {
+            score_threshold: Some(0.4),
+            iou_threshold: Some(0.5),
+            max_boxes_per_class: Some(20),
+        };
+        let hef = halo_hailo::NmsOptions::default();
+        assert_eq!(nms, [hef, set, hef, hef]);
+        let warnings: Vec<String> = c
+            .warnings()
+            .into_iter()
+            .filter(|w| !w.starts_with("default_"))
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "bad: nms_score_threshold 1.5 is outside 0..=1, using the HEF's",
+                "bad: nms_iou_threshold -0.1 is outside 0..=1, using the HEF's",
+                "bad: nms_max_boxes_per_class 0 means the HEF's",
+                "p: the nms_* settings apply to detect nets only, ignored",
+            ]
+        );
+        // Unset, they stay out of a written config.
+        let v = serde_json::to_value(&c.models[0]).unwrap();
+        assert!(v.as_object().unwrap().keys().all(|k| !k.starts_with("nms_")), "{v}");
+        assert_eq!(
+            serde_json::to_value(&c.models[1]).unwrap()["nms_max_boxes_per_class"],
+            20
+        );
     }
 
     #[test]

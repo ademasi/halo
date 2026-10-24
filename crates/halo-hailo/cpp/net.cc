@@ -5,11 +5,13 @@
 // lane opens, on a configured model shared by every lane of the net
 // (halo_net_open makes the first lane, halo_net_open_lane more). A lane is
 // used by one thread at a time; lanes may infer concurrently from different
-// threads. ConfiguredInferModel::run serializes the submission on its own
-// mutex and waits for its frame outside it, so the device queues and
-// pipelines the frames of several lanes (HailoRT 5.4.0,
-// ConfiguredInferModelBase::run; the hRPC client's run_async locks too). The
-// configured model is released with the last lane.
+// threads. A lane waits for room in the net's queue and submits its frame
+// under the net's own mutex, then waits for the frame without it, so the
+// device queues and pipelines the frames of several lanes. Not through
+// ConfiguredInferModel::run: in HailoRT 5.4.0 it keeps the configured
+// model's mutex until its frame is done (ConfiguredInferModelBase::run), so
+// lanes using it take turns. The configured model is released with the last
+// lane.
 //
 // halo_net_infer copies the RGB frame in, runs it through the scheduler and
 // copies every output out as float32:
@@ -21,6 +23,13 @@
 //    {y_min, x_min, y_max, x_max, score}, coordinates normalized to the input.
 //    The classes are packed back to back; the frame is sized for the maximum
 //    (classes * (1 + 5 * max_bboxes_per_class) floats).
+//
+// The NMS post-process (decoding the raw heads, then NMS) is an op of the
+// HEF that HailoRT runs on the CPU. On the 10H that is the accelerator's own
+// CPU: configure() sends the stream settings to hailort_server, which builds
+// the pipeline there, and only the NMS output crosses PCIe. Its score
+// threshold, IoU threshold and boxes per class can be set at open; the
+// classes filter mask is not sent over hRPC in 5.4.0, so it is not offered.
 #include "common.h"
 
 #include <hailo/infer_model.hpp>
@@ -60,6 +69,8 @@ struct Shared {
     std::vector<OutputDesc> outputs;
     // Frames HailoRT queues for the net at once (0 if it did not say).
     size_t queue_size = 0;
+    // Held by a lane while it waits for room in the queue and submits.
+    std::mutex submit;
 };
 
 } // namespace
@@ -97,9 +108,10 @@ std::unique_ptr<HaloNet> make_lane(std::shared_ptr<Shared> shared)
 
 // `batch_size` 0 leaves the batch to HailoRT (1 for multi-context nets);
 // above 1 the scheduler runs up to that many queued frames through each
-// context of a multi-context net before switching.
-extern "C" int halo_net_open(HaloDevice *dev, const char *hef, uint16_t batch_size, HaloNet **out, char *err,
-    size_t err_len)
+// context of a multi-context net before switching. The NMS settings apply
+// to NMS outputs; a negative threshold or 0 boxes keeps the HEF's value.
+extern "C" int halo_net_open(HaloDevice *dev, const char *hef, uint16_t batch_size, float nms_score_threshold,
+    float nms_iou_threshold, uint32_t nms_max_boxes_per_class, HaloNet **out, char *err, size_t err_len)
 {
     *out = nullptr;
     return halo::guard(err, err_len, [&] {
@@ -121,7 +133,12 @@ extern "C" int halo_net_open(HaloDevice *dev, const char *hef, uint16_t batch_si
         for (auto &o : net->model->outputs()) {
             auto stream = net->model->output(o.name()).expect("output stream");
             stream.set_format_type(HAILO_FORMAT_TYPE_FLOAT32);
-            if (stream.is_nms()) stream.set_format_order(HAILO_FORMAT_ORDER_HAILO_NMS_BY_CLASS);
+            if (!stream.is_nms()) continue;
+            stream.set_format_order(HAILO_FORMAT_ORDER_HAILO_NMS_BY_CLASS);
+            if (nms_score_threshold >= 0) stream.set_nms_score_threshold(nms_score_threshold);
+            if (nms_iou_threshold >= 0) stream.set_nms_iou_threshold(nms_iou_threshold);
+            // Also shrinks the stream's NMS shape and frame size.
+            if (nms_max_boxes_per_class > 0) stream.set_nms_max_proposals_per_class(nms_max_boxes_per_class);
         }
         if (batch_size > 0) net->model->set_batch_size(batch_size);
 
@@ -216,9 +233,14 @@ extern "C" int halo_net_infer(HaloNet *lane, const uint8_t *rgb, size_t rgb_len,
             }
         }
         std::memcpy(lane->input.data(), rgb, rgb_len);
-        // run() waits for room in the net's queue, submits under the model's
-        // own lock and waits for this frame outside it.
-        check(lane->net->configured.run(lane->bindings, INFER_TIMEOUT), "run");
+        auto &net = *lane->net;
+        AsyncInferJob job;
+        {
+            std::lock_guard<std::mutex> lock(net.submit);
+            check(net.configured.wait_for_async_ready(INFER_TIMEOUT), "wait for room in the queue");
+            job = net.configured.run_async(lane->bindings).expect("run_async");
+        }
+        check(job.wait(INFER_TIMEOUT), "wait for the frame");
         for (size_t i = 0; i < n_outs; i++) {
             std::memcpy(outs[i], lane->outputs[i].data(), lane->outputs[i].size());
         }

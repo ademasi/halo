@@ -13,7 +13,8 @@
 //!   detect, `scrfd*` faces, `arcface*` embedding, anything else ImageNet
 //!   classify), fixed outputs in the real output layouts (see
 //!   [`crate::Tensor`]). Any number of lanes, which run independently; the
-//!   batch size is ignored.
+//!   batch size is ignored. The detector applies the [`NmsOptions`] score
+//!   floor and boxes per class to its fixed boxes, as HailoRT would.
 //!
 //! `HALO_FAKE_DELAY_MS` adds that many ms per ASR window, per generated word
 //! and per net inference.
@@ -26,7 +27,7 @@ use serde_json::Value;
 
 use crate::{
     Asr, AsrEvent, AsrOptions, Device, DeviceInfo, Error, Finish, Frame, GenParams, GenStats, Llm, Net, NetOptions,
-    Result, Segment, Tensor, Vlm,
+    NmsOptions, Result, Segment, Tensor, Vlm,
 };
 
 pub const SAMPLE_RATE: usize = 16_000;
@@ -66,9 +67,9 @@ impl Device for FakeDevice {
         Ok(Box::new(FakeLlm))
     }
 
-    fn open_net(&self, hef: &Path, _o: &NetOptions) -> Result<Box<dyn Net>> {
+    fn open_net(&self, hef: &Path, o: &NetOptions) -> Result<Box<dyn Net>> {
         extra_delay();
-        Ok(Box::new(FakeNet::for_hef(hef)))
+        Ok(Box::new(FakeNet::for_hef(hef).with_nms(o.nms)))
     }
 
     fn host_mb_estimate(&self, _hef: &Path) -> u64 {
@@ -284,6 +285,8 @@ pub enum FakeNetKind {
 
 pub struct FakeNet {
     pub kind: FakeNetKind,
+    /// Detector only: what HailoRT's NMS would apply to the fixed boxes.
+    pub nms: NmsOptions,
 }
 
 impl FakeNet {
@@ -304,7 +307,14 @@ impl FakeNet {
         } else {
             FakeNetKind::Classify
         };
-        Self { kind }
+        Self {
+            kind,
+            nms: NmsOptions::default(),
+        }
+    }
+
+    pub fn with_nms(self, nms: NmsOptions) -> Self {
+        Self { nms, ..self }
     }
 }
 
@@ -312,6 +322,8 @@ impl FakeNet {
 /// (class, [y_min, x_min, y_max, x_max, score]) normalized to the input.
 pub const FAKE_NMS_CLASSES: u32 = 80;
 pub const FAKE_NMS_MAX_BOXES: u32 = 100;
+/// The fake HEF's NMS score threshold, as the model zoo YOLOs'.
+pub const FAKE_NMS_SCORE_FLOOR: f32 = 0.2;
 pub const FAKE_DETECTIONS: [(u32, [f32; 5]); 2] = [(0, [0.2, 0.3, 0.8, 0.7, 0.9]), (15, [0.5, 0.5, 0.9, 0.95, 0.6])];
 
 /// ImageNet class with the highest fake logit (281 = tabby cat).
@@ -327,7 +339,10 @@ impl Net for FakeNet {
     }
 
     fn open_lane(&self) -> Result<Box<dyn Net>> {
-        Ok(Box::new(FakeNet { kind: self.kind }))
+        Ok(Box::new(FakeNet {
+            kind: self.kind,
+            nms: self.nms,
+        }))
     }
 
     fn infer(&mut self, frame: &Frame) -> Result<Vec<Tensor>> {
@@ -342,7 +357,7 @@ impl Net for FakeNet {
         }
         extra_delay();
         Ok(match self.kind {
-            FakeNetKind::Detect => vec![fake_nms()],
+            FakeNetKind::Detect => vec![fake_nms(&self.nms)],
             FakeNetKind::Faces => fake_scrfd(h, w),
             FakeNetKind::Pose => fake_yolov8_pose(h, w),
             FakeNetKind::Embed => vec![Tensor {
@@ -365,20 +380,26 @@ impl Net for FakeNet {
     }
 }
 
-fn fake_nms() -> Tensor {
+/// The fixed boxes in `HAILO_NMS_BY_CLASS` layout, without those under the
+/// score floor and at most `max_boxes_per_class` per class (the HEF's
+/// [`FAKE_NMS_SCORE_FLOOR`] and [`FAKE_NMS_MAX_BOXES`] unless set).
+fn fake_nms(nms: &NmsOptions) -> Tensor {
+    let floor = nms.score_threshold.unwrap_or(FAKE_NMS_SCORE_FLOOR);
+    let max_boxes = nms.max_boxes_per_class.unwrap_or(FAKE_NMS_MAX_BOXES);
     let mut data = Vec::new();
     for class in 0..FAKE_NMS_CLASSES {
         let boxes: Vec<&[f32; 5]> = FAKE_DETECTIONS
             .iter()
-            .filter(|(c, _)| *c == class)
+            .filter(|(c, b)| *c == class && b[4] >= floor)
             .map(|(_, b)| b)
+            .take(max_boxes as usize)
             .collect();
         data.push(boxes.len() as f32);
         boxes.into_iter().for_each(|b| data.extend_from_slice(b));
     }
     Tensor {
         name: "fake/nms".into(),
-        shape: vec![FAKE_NMS_CLASSES, FAKE_NMS_MAX_BOXES, 5],
+        shape: vec![FAKE_NMS_CLASSES, max_boxes, 5],
         data,
     }
 }
@@ -685,5 +706,47 @@ mod tests {
         // A lane is the same net.
         let mut lane = pose.open_lane().unwrap();
         assert_eq!(lane.infer(&ok).unwrap(), heads);
+    }
+
+    #[test]
+    fn detector_applies_nms_options() {
+        let frame = Frame {
+            width: 640,
+            height: 640,
+            rgb: vec![0; 640 * 640 * 3],
+        };
+        let counts = |t: &Tensor| -> Vec<(usize, f32)> {
+            // (class, count) of every class with boxes; the counts lead each class.
+            let (mut i, mut out) = (0, Vec::new());
+            for class in 0..t.shape[0] as usize {
+                let n = t.data[i];
+                if n > 0.0 {
+                    out.push((class, n));
+                }
+                i += 1 + 5 * n as usize;
+            }
+            out
+        };
+        let o = NetOptions {
+            nms: NmsOptions {
+                score_threshold: Some(0.7),
+                max_boxes_per_class: Some(1),
+                ..NmsOptions::default()
+            },
+            ..NetOptions::default()
+        };
+        let mut net = FakeDevice.open_net(Path::new("yolov11s.hef"), &o).unwrap();
+        let t = net.infer(&frame).unwrap().remove(0);
+        assert_eq!(t.shape, [FAKE_NMS_CLASSES, 1, 5]);
+        assert_eq!(counts(&t), [(0, 1.0)], "the 0.6 cat is under the floor");
+        // Lanes keep the options; the HEF's defaults keep both boxes.
+        let t = net.open_lane().unwrap().infer(&frame).unwrap().remove(0);
+        assert_eq!(counts(&t), [(0, 1.0)]);
+        let mut net = FakeDevice
+            .open_net(Path::new("yolov11s.hef"), &NetOptions::default())
+            .unwrap();
+        let t = net.infer(&frame).unwrap().remove(0);
+        assert_eq!(t.shape, [FAKE_NMS_CLASSES, FAKE_NMS_MAX_BOXES, 5]);
+        assert_eq!(counts(&t), [(0, 1.0), (15, 1.0)]);
     }
 }

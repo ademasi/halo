@@ -19,6 +19,9 @@ unsafe extern "C" {
         dev: *mut HaloDevice,
         hef: *const c_char,
         batch_size: u16,
+        nms_score_threshold: f32,
+        nms_iou_threshold: f32,
+        nms_max_boxes_per_class: u32,
         out: *mut *mut HaloNet,
         err: *mut c_char,
         err_len: usize,
@@ -83,8 +86,24 @@ pub(super) fn open(dev: &DevicePtr, hef: &Path, o: &NetOptions) -> Result<Box<dy
     let path = CString::new(hef.as_os_str().as_bytes()).map_err(|_| Error::Hef("path contains NUL".into()))?;
     let (mut raw, mut err) = (std::ptr::null_mut(), ErrBuf::new());
     let batch_size = o.batch_size.unwrap_or(0);
+    // Negative thresholds and 0 boxes keep the HEF's values.
+    let nms = o.nms;
+    let (score, iou) = (nms.score_threshold.unwrap_or(-1.0), nms.iou_threshold.unwrap_or(-1.0));
+    let max_boxes = nms.max_boxes_per_class.unwrap_or(0);
     // SAFETY: valid device, NUL-terminated path; raw receives an owned pointer.
-    let status = unsafe { halo_net_open(dev.as_ptr(), path.as_ptr(), batch_size, &mut raw, err.ptr(), err.len()) };
+    let status = unsafe {
+        halo_net_open(
+            dev.as_ptr(),
+            path.as_ptr(),
+            batch_size,
+            score,
+            iou,
+            max_boxes,
+            &mut raw,
+            err.ptr(),
+            err.len(),
+        )
+    };
     err.check(status)?;
     let mut net = HailoNet {
         raw,

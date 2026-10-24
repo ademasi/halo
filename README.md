@@ -119,9 +119,17 @@ A model entry:
 | `device_mb` | HEF size × 1.1 + 30 | Hailo memory the model takes, for the dashboard estimate |
 | `concurrency` | `4` | vision nets: requests the net works on at once (each with its own device buffers, so the chip pipelines their frames); `1` = one at a time. GenAI models always take one at a time |
 | `batch_size` | HailoRT's (1 for multi-context nets) | vision nets: frames the scheduler runs through each context of a multi-context net before switching (it batches what is queued, up to this); wants `concurrency` at least as high |
+| `nms_score_threshold` | the HEF's (0.2 for the YOLOs) | detect nets: candidates scoring under this are dropped before NMS, so it is a floor under a request's `threshold`: a request asking for less gets boxes from this score up |
+| `nms_iou_threshold` | the HEF's (0.7) | detect nets: NMS drops a box that overlaps a better one of its class by this much |
+| `nms_max_boxes_per_class` | the HEF's (100) | detect nets: boxes NMS keeps per class, best first |
 | `aliases` | `[]` | other names that select this model |
 
 Ids and aliases must be unique, case-insensitively.
+
+The `nms_*` keys change what a detector returns, not its speed: HailoRT runs the YOLO NMS on the
+Hailo-10H's own CPU, and no setting saved more than ~0.6 ms of a 21 ms frame. For throughput
+under load, `"batch_size": 4, "concurrency": 8` took YOLOv11s from ~120 to ~180 frames/s at 12
+clients, for ~1 ms more per frame with one client ([docs/design.md](docs/design.md) §6).
 
 Server environment: `RUST_LOG` (default `info` in the unit), `HALO_FAKE_DELAY_MS` (slows the
 fake backend down, for testing). halod refuses to start a second instance for the same user

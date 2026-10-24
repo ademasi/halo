@@ -202,7 +202,8 @@ pub trait Vlm: Llm {
 /// NMS outputs keep Hailo's `HAILO_NMS_BY_CLASS` float layout in `data`
 /// (per class: box count, then count × `[y_min, x_min, y_max, x_max, score]`,
 /// coordinates normalized to the net input) with
-/// `shape = [classes, max_boxes_per_class, 5]`. Other outputs are NHWC, e.g.
+/// `shape = [classes, max_boxes_per_class, 5]` ([`NmsOptions`] can change
+/// the boxes per class). Other outputs are NHWC, e.g.
 /// `[h, w, c]` or `[1, n]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tensor {
@@ -218,6 +219,24 @@ pub struct NetOptions {
     /// through each context of a multi-context net before it switches
     /// contexts or nets, and fewer when fewer are queued.
     pub batch_size: Option<u16>,
+    /// The NMS post-process of nets with an NMS output; ignored by others.
+    pub nms: NmsOptions,
+}
+
+/// Settings of HailoRT's NMS post-process (e.g. YOLOv8-Post-Process), which
+/// decodes the raw heads and runs NMS before the output reaches halod. None
+/// keeps the HEF's own value (`hailortcli parse-hef` prints them; the model
+/// zoo YOLOs: score 0.2, IoU 0.7, 100 boxes per class).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NmsOptions {
+    /// Candidates scoring under this never reach the output, so it is a
+    /// floor under any threshold a caller filters at.
+    pub score_threshold: Option<f32>,
+    /// Boxes of one class overlapping a better one by at least this much are
+    /// suppressed.
+    pub iou_threshold: Option<f32>,
+    /// Boxes kept per class after NMS, best first; sizes the output.
+    pub max_boxes_per_class: Option<u32>,
 }
 
 /// A vision net, or one lane of it.

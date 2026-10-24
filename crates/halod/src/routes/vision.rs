@@ -335,7 +335,11 @@ mod tests {
     }
 
     async fn send(req: axum::http::request::Builder, body: Body) -> (StatusCode, Value) {
-        let resp = app()
+        send_to(app(), req, body).await
+    }
+
+    async fn send_to(app: Router, req: axum::http::request::Builder, body: Body) -> (StatusCode, Value) {
+        let resp = app
             .oneshot(req.header("authorization", "Bearer secret").body(body).unwrap())
             .await
             .unwrap();
@@ -391,6 +395,36 @@ mod tests {
         let (s, v) = post_json("/halo/vision/detect", json!({ "image": uri, "threshold": 0.7 })).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["detections"].as_array().unwrap().len(), 1);
+    }
+
+    /// A detect net's `nms_score_threshold` is a floor under the request's
+    /// threshold: below a 0.7 floor the fake cat (0.6) is gone whatever the
+    /// request asks for.
+    #[tokio::test]
+    async fn nms_score_threshold_is_a_floor() {
+        let mut cfg = Config {
+            token: "secret".into(),
+            ..Config::default()
+        };
+        let yolo = cfg.models.iter_mut().find(|m| m.id == "yolov11s").unwrap();
+        yolo.nms_score_threshold = Some(0.7);
+        let app = crate::fake_app(cfg).0;
+        let image = STANDARD.encode(png(64, 48));
+        let cases: [(&str, Option<f32>, &[&str]); 4] = [
+            ("yolov11s", None, &["person"]),
+            ("yolov11s", Some(0.1), &["person"]),
+            ("yolov11s", Some(0.95), &[]),
+            ("yolov8n", Some(0.1), &["person", "cat"]),
+        ];
+        for (model, threshold, want) in cases {
+            let body = json!({ "model": model, "image": image, "threshold": threshold });
+            let req = Request::post("/halo/vision/detect").header(CONTENT_TYPE, "application/json");
+            let (s, v) = send_to(app.clone(), req, Body::from(body.to_string())).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let r: DetectResponse = serde_json::from_value(v).unwrap();
+            let labels: Vec<&str> = r.detections.iter().map(|d| d.label.as_str()).collect();
+            assert_eq!(labels, want, "{model} at {threshold:?}");
+        }
     }
 
     #[tokio::test]

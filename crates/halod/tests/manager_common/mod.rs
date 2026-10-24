@@ -160,7 +160,10 @@ impl Net for TestNet {
         self.lanes.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(TestNet {
             name: self.name.clone(),
-            inner: FakeNet { kind: self.inner.kind },
+            inner: FakeNet {
+                kind: self.inner.kind,
+                nms: self.inner.nms,
+            },
             log: self.log.clone(),
             open: self.lanes.clone(),
             lanes: self.lanes.clone(),
