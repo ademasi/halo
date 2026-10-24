@@ -420,6 +420,14 @@ live request, the newest log lines, a status line and key hints. It renders only
 `/halo/events` and reconnects every 0.5 s while halod restarts. `Enter` opens the details of a
 model or request, which are built from memory and never cost a request.
 
+The config's `server` may list several URLs of one halod (LAN, then VPN). At start the client
+probes `/health` on them, staggered by 100 ms so a fast first URL costs no request on the others,
+and takes the first in priority order that answers, waiting at most 300 ms for a preferred one
+before a later answer wins (`servers.rs`). The choice lives in an `Arc` shared by every clone of
+the `Client`, so when a connection is refused, one re-probe moves the dashboard's event stream,
+its actions and the polls together. A request that could not connect is rebuilt for the new URL
+from its path and sent again; a streamed upload cannot be, so only the requests after it move.
+
 One-shot commands: `chat`, `see`, `transcribe`, `detect`, `pose`, `models`, `pull`, `load`,
 `unload`.
 `transcribe` converts each input locally with ffmpeg to 16 kHz mono WAV, uploads it, streams the

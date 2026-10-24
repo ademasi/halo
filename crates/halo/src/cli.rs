@@ -14,6 +14,7 @@ Dashboard keys:
   q Ctrl-C                quit
 
 Config: $XDG_CONFIG_HOME/halo/config.json {\"server\": …, \"token\": …} (mode 600).
+\"server\" may be a list of URLs (e.g. LAN, then VPN): the first that answers is used.
 Colors: HALO_ACCENT overrides the accent (a color name, palette index or #rrggbb).";
 
 /// Console client for halod, the Hailo-10H inference server. Without a
@@ -21,7 +22,8 @@ Colors: HALO_ACCENT overrides the accent (a color name, palette index or #rrggbb
 #[derive(Debug, Parser)]
 #[command(name = "halo", version, after_help = KEYS)]
 pub struct Cli {
-    /// halod base URL [default: config file, then http://localhost:8840]
+    /// halod base URL, used as the only one (no probing) [default: config
+    /// file, then http://localhost:8840]
     #[arg(long, global = true, env = "HALO_SERVER")]
     pub server: Option<String>,
     /// API token [default: config file]

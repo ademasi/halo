@@ -12,11 +12,12 @@ use halo_proto::{
     ActionResponse, DetectResponse, Event, PoseResponse, Segment, Status, TranscriptionResponse, VisionRequest,
 };
 use reqwest::multipart::{Form, Part};
-use reqwest::{Body, Method, RequestBuilder, Response};
+use reqwest::{Body, Method, Request, RequestBuilder, Response, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
+use crate::servers::{Servers, Timing};
 use crate::sse;
 
 /// Quick control calls; streams and model loads have no overall timeout.
@@ -27,7 +28,8 @@ const RECONNECT_FOR: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Client {
-    base: String,
+    /// Shared by every clone, so a switch to another server is seen by all.
+    servers: Arc<Servers>,
     token: Option<String>,
     http: reqwest::Client,
     reconnect_for: Duration,
@@ -58,15 +60,27 @@ pub struct Upload<'a> {
 
 impl Client {
     pub fn new(base: &str, token: Option<String>) -> anyhow::Result<Self> {
+        Self::with_servers(vec![base.to_owned()], token)
+    }
+
+    /// Several base URLs of the same halod, in priority order. The first is
+    /// in use until [`pick`](Self::pick).
+    pub fn with_servers(urls: Vec<String>, token: Option<String>) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self {
-            base: base.trim_end_matches('/').to_owned(),
+            servers: Arc::new(Servers::new(urls, Timing::default())),
             token,
             http,
             reconnect_for: RECONNECT_FOR,
         })
+    }
+
+    /// Use the first server that answers (see [`crate::servers::best`]);
+    /// free with a single one.
+    pub async fn pick(&self) {
+        self.servers.pick(&self.http).await;
     }
 
     /// How long a refused connection is retried (0: fail at once).
@@ -75,18 +89,20 @@ impl Client {
         self
     }
 
+    /// The server in use.
     pub fn base(&self) -> &str {
-        &self.base
+        self.servers.base()
     }
 
     /// `hailo-host:8840`: the base without its scheme.
     pub fn host(&self) -> &str {
-        self.base.split_once("://").map_or(&self.base, |(_, h)| h)
+        let base = self.base();
+        base.split_once("://").map_or(base, |(_, h)| h)
     }
 
     /// A request to `path` (starting with `/`) with the token attached.
     pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        let req = self.http.request(method, format!("{}{path}", self.base));
+        let req = self.http.request(method, format!("{}{path}", self.base()));
         match &self.token {
             Some(t) => req.bearer_auth(t),
             None => req,
@@ -101,10 +117,11 @@ impl Client {
     /// One `/halo/status` attempt, no retries: for polling while halod may
     /// be restarting.
     pub async fn status_once(&self) -> anyhow::Result<Status> {
+        let server = self.servers.current();
         let req = self
             .request(Method::GET, "/halo/status")
             .timeout(Duration::from_secs(5));
-        json(req.send().await.map_err(|e| self.send_error(e))?).await
+        json(req.send().await.map_err(|e| self.send_error(e, server, false))?).await
     }
 
     /// `action` is load, unload or pull. Returns when the server is done.
@@ -219,39 +236,87 @@ impl Client {
         json(self.send(req).await?).await
     }
 
-    /// Send `req`. When the body can be replayed (not for streamed
-    /// uploads), a 503 with Retry-After (halod restarting to free the chip)
-    /// is retried after that delay, a few times, and a refused connection
-    /// (halod between two processes) for a few seconds.
+    /// Send `req` to the server in use. When the body can be replayed (not
+    /// for streamed uploads), a 503 with Retry-After (halod restarting to
+    /// free the chip) is retried after that delay, a few times, and a refused
+    /// connection (halod between two processes) for a few seconds. With
+    /// several servers, a refused connection first probes them again: when
+    /// another one answers, the request and all later ones go there.
     async fn send(&self, req: RequestBuilder) -> anyhow::Result<Response> {
+        let req = req
+            .build()
+            .map_err(|e| self.send_error(e, self.servers.current(), false))?;
+        let path = self.servers.path_of(req.url()).map(str::to_owned);
+        // `req` as sent to server `i`.
+        let to = |mut req: Request, i: usize| {
+            if let Some(path) = &path
+                && let Ok(url) = Url::parse(&format!("{}{path}", self.servers.urls()[i]))
+            {
+                *req.url_mut() = url;
+            }
+            req
+        };
         let t0 = std::time::Instant::now();
-        let mut retries_503 = 0;
-        loop {
-            let Some(attempt) = req.try_clone() else { break };
-            match attempt.send().await {
+        let (mut retries_503, mut probed) = (0, false);
+        while let Some(attempt) = req.try_clone() {
+            let server = self.servers.current();
+            let e = match self.http.execute(to(attempt, server)).await {
                 Ok(resp) => match retry_after(&resp) {
                     Some(wait) if retries_503 < RETRIES_503 => {
                         retries_503 += 1;
                         tokio::time::sleep(wait).await;
+                        continue;
                     }
                     _ => return Ok(resp),
                 },
-                Err(e) if e.is_connect() && t0.elapsed() < self.reconnect_for => {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                Err(e) => e,
+            };
+            if e.is_connect() && !probed {
+                probed = true;
+                if self.servers.failover(&self.http, server).await {
+                    continue;
                 }
-                Err(e) => return Err(self.send_error(e)),
+            }
+            if e.is_connect() && t0.elapsed() < self.reconnect_for {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            return Err(self.send_error(e, server, probed));
+        }
+        // One attempt; a refused connection still moves the requests after
+        // it to a server that answers.
+        let server = self.servers.current();
+        match self.http.execute(to(req, server)).await {
+            Ok(resp) => Ok(resp),
+            Err(e) => {
+                let probed = e.is_connect();
+                if probed {
+                    self.servers.failover(&self.http, server).await;
+                }
+                Err(self.send_error(e, server, probed))
             }
         }
-        req.send().await.map_err(|e| self.send_error(e))
     }
 
-    fn send_error(&self, e: reqwest::Error) -> anyhow::Error {
+    /// `server`: where the request went. `probed`: whether the others were
+    /// probed after it refused the connection.
+    fn send_error(&self, e: reqwest::Error, server: usize, probed: bool) -> anyhow::Error {
+        let urls = self.servers.urls();
+        let base = &urls[server];
         if e.is_connect() {
-            anyhow!("halod unreachable at {}", self.base)
+            let now = self.servers.current();
+            if now != server {
+                anyhow!("halod unreachable at {base}, switched to {}", urls[now])
+            } else if probed && urls.len() > 1 {
+                let others: Vec<_> = urls.iter().filter(|u| *u != base).map(String::as_str).collect();
+                anyhow!("halod unreachable at {base} (also tried {})", others.join(", "))
+            } else {
+                anyhow!("halod unreachable at {base}")
+            }
         } else if e.is_timeout() {
-            anyhow!("halod at {} did not answer in time", self.base)
+            anyhow!("halod at {base} did not answer in time")
         } else {
-            anyhow!(e).context(format!("talking to {}", self.base))
+            anyhow!(e).context(format!("talking to {base}"))
         }
     }
 }

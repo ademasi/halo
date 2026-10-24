@@ -1,15 +1,18 @@
 //! The client against a small mock of halod.s wire formats: streamed
 //! chat chunks, streamed transcription segments (with a failure mid-stream
-//! to exercise resume), detection and pose. Independent of halod's progress.
+//! to exercise resume), detection and pose, and the choice between several
+//! servers. Independent of halod's progress.
 
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Multipart, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use halo::api::Client;
 use halo::commands::{self, ChatOpts, TranscribeOpts};
@@ -26,6 +29,9 @@ struct Mock {
     /// Fail the next transcription after this many segments.
     fail_after: Mutex<Option<usize>>,
     chat_bodies: Mutex<Vec<Value>>,
+    /// `/health` calls, and how long each takes to answer.
+    health: AtomicUsize,
+    health_delay_ms: AtomicU64,
 }
 
 fn sse(events: &[String]) -> Response {
@@ -113,18 +119,46 @@ async fn pose(Json(body): Json<Value>) -> Json<PoseResponse> {
     })
 }
 
-async fn serve() -> (Client, Arc<Mock>) {
+async fn health(State(m): State<Arc<Mock>>) -> Json<Value> {
+    m.health.fetch_add(1, Ordering::Relaxed);
+    let delay = m.health_delay_ms.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(delay)).await;
+    Json(json!({"status": "ok"}))
+}
+
+/// A mock halod: its base URL, its state and the task serving it (abort it
+/// and new connections are refused). `close`: one request per connection,
+/// so nothing stays pooled after the abort.
+async fn spawn_mock(close: bool) -> (String, Arc<Mock>, tokio::task::JoinHandle<()>) {
     let mock = Arc::new(Mock::default());
-    let app = Router::new()
+    let mut app = Router::new()
+        .route("/health", get(health))
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/v1/chat/completions", post(chat))
         .route("/halo/vision/detect", post(detect))
         .route("/halo/vision/pose", post(pose))
         .with_state(mock.clone());
+    if close {
+        app = app.layer(axum::middleware::map_response(|mut r: Response| async {
+            r.headers_mut().insert(header::CONNECTION, "close".parse().unwrap());
+            r
+        }));
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (Client::new(&format!("http://{addr}"), Some("t".into())).unwrap(), mock)
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), mock, task)
+}
+
+async fn serve() -> (Client, Arc<Mock>) {
+    let (base, mock, _) = spawn_mock(false).await;
+    (Client::new(&base, Some("t".into())).unwrap(), mock)
+}
+
+/// A local URL that refuses connections.
+fn closed_port() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
 }
 
 fn write_wav(path: &std::path::Path, seconds: u32) {
@@ -374,4 +408,126 @@ async fn a_503_with_retry_after_is_retried() {
     let client = Client::new(&format!("http://{addr}"), None).unwrap();
     let v = client.chat(&json!({"messages": []})).await.unwrap();
     assert_eq!(v["choices"][0]["message"]["content"], "ok");
+}
+
+#[tokio::test]
+async fn several_servers_use_the_first_that_answers() {
+    let (lan, lan_mock, _) = spawn_mock(false).await;
+    let (vpn, vpn_mock, _) = spawn_mock(false).await;
+    let client = Client::with_servers(vec![lan.clone(), vpn.clone()], None).unwrap();
+    assert_eq!(client.base(), lan, "the first until picked");
+    let t0 = Instant::now();
+    client.pick().await;
+    assert_eq!(client.base(), lan);
+    assert!(t0.elapsed() < Duration::from_millis(100), "{:?}", t0.elapsed());
+    assert_eq!(lan_mock.health.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        vpn_mock.health.load(Ordering::Relaxed),
+        0,
+        "a fast LAN costs no VPN request"
+    );
+
+    // The first refuses: the second is probed at once, without waiting.
+    let down = closed_port();
+    let client = Client::with_servers(vec![down, vpn.clone()], None).unwrap();
+    let t0 = Instant::now();
+    client.pick().await;
+    assert_eq!(client.base(), vpn);
+    assert!(t0.elapsed() < Duration::from_millis(100), "{:?}", t0.elapsed());
+    let v = client.chat(&json!({"messages": []})).await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Hello world");
+    assert_eq!(vpn_mock.chat_bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_slow_server_loses_to_one_that_answered() {
+    let (lan, lan_mock, _) = spawn_mock(false).await;
+    let (vpn, vpn_mock, _) = spawn_mock(false).await;
+    lan_mock.health_delay_ms.store(1500, Ordering::Relaxed);
+    let client = Client::with_servers(vec![lan.clone(), vpn.clone()], None).unwrap();
+    let t0 = Instant::now();
+    client.pick().await;
+    assert_eq!(client.base(), vpn);
+    let took = t0.elapsed();
+    assert!(
+        took >= Duration::from_millis(250) && took < Duration::from_millis(1000),
+        "{took:?}"
+    );
+
+    // Nothing answers within the patience: the first answer after it wins,
+    // even from the less preferred server.
+    vpn_mock.health_delay_ms.store(500, Ordering::Relaxed);
+    let client = Client::with_servers(vec![lan, vpn.clone()], None).unwrap();
+    let t0 = Instant::now();
+    client.pick().await;
+    assert_eq!(client.base(), vpn);
+    assert!(t0.elapsed() < Duration::from_millis(1200), "{:?}", t0.elapsed());
+}
+
+#[tokio::test]
+async fn when_no_server_answers_errors_name_them_all() {
+    let (a, b) = (closed_port(), closed_port());
+    let client = Client::with_servers(vec![a.clone(), b.clone()], None)
+        .unwrap()
+        .reconnect_for(Duration::ZERO);
+    let t0 = Instant::now();
+    client.pick().await;
+    assert_eq!(client.base(), a, "the first, so errors name it");
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "no wait for the patience: {:?}",
+        t0.elapsed()
+    );
+    let err = client.status().await.unwrap_err().to_string();
+    assert_eq!(err, format!("halod unreachable at {a} (also tried {b})"));
+    // A single poll does not probe.
+    let err = client.status_once().await.unwrap_err().to_string();
+    assert_eq!(err, format!("halod unreachable at {a}"));
+}
+
+#[tokio::test]
+async fn a_server_that_goes_away_mid_session_is_left_for_the_next() {
+    let (lan, _, lan_task) = spawn_mock(true).await;
+    let (vpn, vpn_mock, _) = spawn_mock(false).await;
+    let client = Client::with_servers(vec![lan.clone(), vpn.clone()], None).unwrap();
+    client.pick().await;
+    assert_eq!(client.base(), lan);
+    let other = client.clone().reconnect_for(Duration::ZERO);
+
+    lan_task.abort();
+    let _ = lan_task.await;
+    let v = client.chat(&json!({"messages": []})).await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Hello world");
+    assert_eq!(client.base(), vpn);
+    assert_eq!(other.base(), vpn, "every clone follows");
+    assert_eq!(vpn_mock.chat_bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_upload_that_cannot_connect_moves_the_next_file() {
+    let (vpn, _, _) = spawn_mock(false).await;
+    let down = closed_port();
+    // Not picked: the first server is in use, as when it vanishes mid-run.
+    let client = Client::with_servers(vec![down.clone(), vpn.clone()], None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.wav"), dir.path().join("b.wav"));
+    write_wav(&a, 3);
+    write_wav(&b, 3);
+    let opts = TranscribeOpts {
+        files: vec![a, b],
+        ..Default::default()
+    };
+    let mut out = Out::capture(false);
+    let err = commands::transcribe_with_state(&client, &opts, &dir.path().join("s"), &mut out)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "1 of 2 files failed, 1 done");
+    let stderr = out.stderr_text();
+    assert!(
+        stderr.contains(&format!(
+            "✗ failed: a.wav · halod unreachable at {down}, switched to {vpn}"
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("✓ done: b.wav → b.txt, b.srt"), "{stderr}");
 }

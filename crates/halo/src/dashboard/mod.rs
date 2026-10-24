@@ -121,7 +121,8 @@ async fn events(client: Client, tx: mpsc::UnboundedSender<Msg>) {
         let since = Instant::now();
         let reason = match client.events().await {
             Ok(mut stream) => {
-                if tx.send(Msg::Connected).is_err() {
+                let host = client.host().to_owned();
+                if tx.send(Msg::Connected { host }).is_err() {
                     return;
                 }
                 loop {

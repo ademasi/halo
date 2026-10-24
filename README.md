@@ -133,6 +133,28 @@ fake backend down, for testing). halod refuses to start a second instance for th
 Precedence: `--server` / `--token` flags, then `HALO_SERVER` / `HALO_TOKEN`, then the file, then
 the default server `http://localhost:8840`. A server without a scheme gets `http://`.
 
+`server` can also list several URLs of the same halod in priority order, e.g. for a laptop that
+reaches it over the LAN at home and over a VPN elsewhere:
+
+```json
+{"server": ["http://<hailo-host>:8840", "http://<vpn-name>:8840"], "token": "…"}
+```
+
+The client then probes `GET /health` (no token needed) and uses the first URL, in that order,
+that answers 200. Each URL is probed 100 ms after the previous one, or at once when that one
+failed, so a LAN that answers costs one round trip and nothing over the VPN. A URL that has not
+answered after 300 ms loses to a later one that has; when none has by then, the first to answer
+wins, and a probe gives up after 2 s. When no URL answers, the first is used, so errors name it
+(and the others tried). The URL in use is the one on the `● halo → …` line and in the dashboard
+header.
+
+The choice holds for the process. When a connection to the URL in use fails, the client probes
+again and moves to one that answers: the request is retried there, and the dashboard's event
+stream and every later request follow. It does not move back to a preferred URL while the one in
+use keeps answering; the next command does. A transcription upload is not replayed: that file
+fails (its partial is kept, see below) and the next one goes to the new URL. `--server` and
+`HALO_SERVER` take a single URL, used without probing.
+
 `HALO_ACCENT` sets the accent color (a color name, palette index or `#rrggbb`); `NO_COLOR`
 turns colors off in one-shot output. Partial transcripts live in `$XDG_STATE_HOME/halo/partial/`.
 
@@ -176,10 +198,11 @@ halo load yolov8n
 halo unload qwen3-vl-2b                 # frees the chip: halod restarts with nothing loaded
 ```
 
-Global flags: `--server`, `--token`, `--json` (machine-readable output), `-q`/`--quiet` (only
-results and failures). `transcribe` takes several files, never overwrites `.txt`/`.srt` without
-`--force`, and an interrupted file resumes where it stopped. `--model` defaults to the server's
-`default_asr` / `default_chat` (`default_vlm` with `--image`).
+Global flags: `--server` (one URL, replaces the config file's), `--token`, `--json`
+(machine-readable output), `-q`/`--quiet` (only results and failures). `transcribe` takes
+several files, never overwrites `.txt`/`.srt` without `--force`, and an interrupted file resumes
+where it stopped. `--model` defaults to the server's `default_asr` / `default_chat`
+(`default_vlm` with `--image`).
 
 `detect --save` (`-s`) writes a copy of the image with each box drawn in its class color, a
 `label score` tag on it, and a strip below the picture with the model, the detection count, the

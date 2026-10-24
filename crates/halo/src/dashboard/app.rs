@@ -68,7 +68,11 @@ pub fn parse_key(k: &KeyEvent) -> Option<Key> {
 pub enum Msg {
     Snapshot(Status),
     Event(Event),
-    Connected,
+    /// The event stream is up, on this server (`hailo-host:8840`), which
+    /// changes when the client switched to another.
+    Connected {
+        host: String,
+    },
     Disconnected {
         reason: String,
         retry_in: Duration,
@@ -143,7 +147,7 @@ impl Item {
 }
 
 pub struct App {
-    /// `hailo-host:8840`.
+    /// `hailo-host:8840`: the server in use.
     pub host: String,
     pub theme: Theme,
     pub status: Option<Status>,
@@ -210,7 +214,10 @@ impl App {
             Msg::Event(Event::Model(m)) => self.model(m, now),
             Msg::Event(Event::Request(r)) => self.request(r, now),
             Msg::Event(Event::Log(l)) => self.log(l),
-            Msg::Connected => self.conn = Conn::Live,
+            Msg::Connected { host } => {
+                self.conn = Conn::Live;
+                self.host = host;
+            }
             Msg::Disconnected { reason, retry_in } => {
                 self.conn = Conn::Retrying {
                     reason,
@@ -651,7 +658,7 @@ pub(crate) mod tests {
         for m in &mut fresh.models {
             m.state = ModelState::Unloaded;
         }
-        app.apply(Msg::Connected, now);
+        app.apply(Msg::Connected { host: app.host.clone() }, now);
         app.apply(Msg::Event(Event::Status(fresh)), now);
         assert_eq!(app.toast(now).unwrap().text, "halod restarted · nothing loaded");
         assert_eq!(app.logs[0].msg, "halod restarted · nothing loaded (pid 4243)");
@@ -696,7 +703,7 @@ pub(crate) mod tests {
             now,
         );
         assert!(matches!(app.conn, Conn::Retrying { .. }));
-        app.apply(Msg::Connected, now);
+        app.apply(Msg::Connected { host: app.host.clone() }, now);
         assert_eq!(app.conn, Conn::Live);
     }
 }

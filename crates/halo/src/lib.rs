@@ -12,6 +12,7 @@ pub mod dashboard;
 pub mod fmt;
 pub mod out;
 pub mod progress;
+pub mod servers;
 pub mod sse;
 pub mod term;
 pub mod text;
@@ -32,8 +33,9 @@ pub async fn run<O: Write, E: Write>(cli: Cli, out: &mut Out<O, E>) -> anyhow::R
         return Ok(());
     }
     let file = config::ClientConfig::load(&config::ClientConfig::path())?;
-    let (server, token) = config::resolve(cli.server, cli.token, file);
-    let client = api::Client::new(&server, token)?;
+    let (servers, token) = config::resolve(cli.server, cli.token, file);
+    let client = api::Client::with_servers(servers, token)?;
+    client.pick().await;
 
     match &cli.command {
         Some(Command::Transcribe { files, .. }) => {
