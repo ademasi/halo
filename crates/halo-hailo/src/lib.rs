@@ -1,8 +1,9 @@
 //! The contract between `halod` and the accelerator.
 //!
 //! Hailo objects are blocking and not `Sync`: the model manager gives every
-//! loaded model its own OS thread and only ever touches it from there. That is
-//! why the model traits are `Send` but not `Sync`.
+//! loaded model its own OS thread (a vision net one per lane, see [`Net`])
+//! and only ever touches it from there. That is why the model traits are
+//! `Send` but not `Sync`.
 
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -48,8 +49,9 @@ pub trait Device: Send + Sync {
     fn open_asr(&self, hef: &Path) -> Result<Box<dyn Asr>>;
     fn open_llm(&self, hef: &Path) -> Result<Box<dyn Llm>>;
     fn open_vlm(&self, hef: &Path) -> Result<Box<dyn Vlm>>;
-    /// Classic vision net (InferModel API).
-    fn open_net(&self, hef: &Path) -> Result<Box<dyn Net>>;
+    /// Classic vision net (InferModel API). More lanes of it come from
+    /// [`Net::open_lane`].
+    fn open_net(&self, hef: &Path, o: &NetOptions) -> Result<Box<dyn Net>>;
 
     /// Host RAM a loaded model is expected to take, in MB, when the catalog
     /// does not say. Default: HEF size + 100 MB.
@@ -209,11 +211,35 @@ pub struct Tensor {
     pub data: Vec<f32>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NetOptions {
+    /// HailoRT batch size; None leaves it to HailoRT (1 for multi-context
+    /// nets). Above 1, the scheduler runs up to that many queued frames
+    /// through each context of a multi-context net before it switches
+    /// contexts or nets, and fewer when fewer are queued.
+    pub batch_size: Option<u16>,
+}
+
+/// A vision net, or one lane of it.
+///
+/// A lane is a handle on the same loaded net with buffers of its own. Lanes
+/// infer concurrently, each from its own thread, and the device queues and
+/// pipelines their frames, so the chip works on one frame while the host
+/// prepares the next. The net stays loaded until its last lane is dropped.
 pub trait Net: Send {
     /// (height, width, channels).
     fn input_shape(&self) -> (u32, u32, u32);
     /// `frame` must match `input_shape`.
     fn infer(&mut self, frame: &Frame) -> Result<Vec<Tensor>>;
+    /// Another lane of this net. `Err(Error::Unsupported)` if the backend has
+    /// none; then one thread serves the net.
+    fn open_lane(&self) -> Result<Box<dyn Net>> {
+        Err(Error::Unsupported("this net has a single lane".into()))
+    }
+    /// Frames the device queues for this net at once, if known.
+    fn device_queue(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The real device (VDevice with group id "SHARED", scheduler on).

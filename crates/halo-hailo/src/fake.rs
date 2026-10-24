@@ -12,7 +12,8 @@
 //! - Nets: chosen by HEF file name (`*pose*` YOLOv8 pose, other `yolo*`
 //!   detect, `scrfd*` faces, `arcface*` embedding, anything else ImageNet
 //!   classify), fixed outputs in the real output layouts (see
-//!   [`crate::Tensor`]).
+//!   [`crate::Tensor`]). Any number of lanes, which run independently; the
+//!   batch size is ignored.
 //!
 //! `HALO_FAKE_DELAY_MS` adds that many ms per ASR window, per generated word
 //! and per net inference.
@@ -24,8 +25,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::{
-    Asr, AsrEvent, AsrOptions, Device, DeviceInfo, Error, Finish, Frame, GenParams, GenStats, Llm, Net, Result,
-    Segment, Tensor, Vlm,
+    Asr, AsrEvent, AsrOptions, Device, DeviceInfo, Error, Finish, Frame, GenParams, GenStats, Llm, Net, NetOptions,
+    Result, Segment, Tensor, Vlm,
 };
 
 pub const SAMPLE_RATE: usize = 16_000;
@@ -65,7 +66,7 @@ impl Device for FakeDevice {
         Ok(Box::new(FakeLlm))
     }
 
-    fn open_net(&self, hef: &Path) -> Result<Box<dyn Net>> {
+    fn open_net(&self, hef: &Path, _o: &NetOptions) -> Result<Box<dyn Net>> {
         extra_delay();
         Ok(Box::new(FakeNet::for_hef(hef)))
     }
@@ -323,6 +324,10 @@ impl Net for FakeNet {
             FakeNetKind::Embed => (112, 112, 3),
             FakeNetKind::Classify => (224, 224, 3),
         }
+    }
+
+    fn open_lane(&self) -> Result<Box<dyn Net>> {
+        Ok(Box::new(FakeNet { kind: self.kind }))
     }
 
     fn infer(&mut self, frame: &Frame) -> Result<Vec<Tensor>> {
@@ -677,5 +682,8 @@ mod tests {
             FakeNet::for_hef(Path::new("resnet_v1_18.hef")).kind,
             FakeNetKind::Classify
         );
+        // A lane is the same net.
+        let mut lane = pose.open_lane().unwrap();
+        assert_eq!(lane.infer(&ok).unwrap(), heads);
     }
 }

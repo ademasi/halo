@@ -1,13 +1,14 @@
 //! On-device checks for the vision pipeline, on the Hailo host:
 //! `HALO_DEVICE=1 cargo test --release -p halo-vision --features hailo --test device -- --ignored --nocapture`
-//! HEFs come from `$HALO_MODELS` (default `~/hailo/models`). Prints per-model latency.
+//! HEFs come from `$HALO_MODELS` (default `~/hailo/models`). Prints per-model latency, and
+//! detection throughput with one and several lanes.
 #![cfg(feature = "hailo")]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use halo_hailo::{Device, Net};
+use halo_hailo::{Device, Net, NetOptions};
 use halo_proto::{
     ClassifyResponse, DetectResponse, EmbedResponse, Face, FacesResponse, POSE_KEYPOINTS, PoseResponse, VisionTask,
 };
@@ -22,10 +23,14 @@ fn device() -> Option<Arc<dyn Device>> {
 }
 
 fn open(dev: &Arc<dyn Device>, model: &str) -> Box<dyn Net> {
+    open_with(dev, model, &NetOptions::default())
+}
+
+fn open_with(dev: &Arc<dyn Device>, model: &str, o: &NetOptions) -> Box<dyn Net> {
     let dir = std::env::var("HALO_MODELS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| Path::new(&std::env::var("HOME").unwrap()).join("hailo/models"));
-    dev.open_net(&dir.join(format!("{model}.hef"))).expect(model)
+    dev.open_net(&dir.join(format!("{model}.hef")), o).expect(model)
 }
 
 fn image(name: &str) -> RgbImage {
@@ -244,4 +249,65 @@ fn classify_top1_is_sensible() {
     assert_eq!(bus.top.len(), 3);
     let buses = ["school bus", "minibus", "trolleybus", "passenger car", "streetcar"];
     assert!(buses.contains(&bus.top[0].label.as_str()), "{:?}", bus.top);
+}
+
+/// Frames per lane in [`lanes_pipeline_frames`].
+const LANE_FRAMES: u32 = 60;
+
+/// Detections as labels and whole-pixel boxes, to compare answers.
+fn summary(v: &serde_json::Value) -> Vec<(String, [i32; 4])> {
+    let d: DetectResponse = serde_json::from_value(v.clone()).unwrap();
+    d.detections
+        .into_iter()
+        .map(|d| (d.label, d.bbox.map(|c| c.round() as i32)))
+        .collect()
+}
+
+/// `lanes` lanes of `net`, each on its own thread running [`LANE_FRAMES`]
+/// detections of `img`; every answer must be `want`. Returns frames/s.
+fn lanes_fps(net: Box<dyn Net>, lanes: usize, model: &str, img: &RgbImage, want: &[(String, [i32; 4])]) -> f64 {
+    let mut all = vec![net];
+    for _ in 1..lanes {
+        all.push(all[0].open_lane().expect("open a lane"));
+    }
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for mut lane in all {
+            s.spawn(move || {
+                for _ in 0..LANE_FRAMES {
+                    let v = run(lane.as_mut(), VisionTask::Detect, model, img, None, None).unwrap();
+                    assert_eq!(summary(&v), want, "{model}: a lane answered differently");
+                }
+            });
+        }
+    });
+    f64::from(LANE_FRAMES) * lanes as f64 / t0.elapsed().as_secs_f64()
+}
+
+/// Several lanes of one net, inferring at the same time, give the same
+/// answers as one. Prints frames/s per lane count and batch size, letterbox
+/// and NMS parsing included (a detect request without HTTP and JPEG
+/// decoding).
+#[test]
+#[ignore = "needs the Hailo device (HALO_DEVICE=1)"]
+fn lanes_pipeline_frames() {
+    let Some(dev) = device() else { return };
+    let img = image("bus.jpg");
+    for model in ["yolov8n", "yolov11s"] {
+        let mut net = open(&dev, model);
+        let want = summary(&run(net.as_mut(), VisionTask::Detect, model, &img, None, None).unwrap());
+        assert_eq!(want[0].0, "bus", "{model} {want:?}");
+        drop(net);
+        for batch_size in [None, Some(2), Some(4)] {
+            for lanes in [1, 2, 4, 6] {
+                let net = open_with(&dev, model, &NetOptions { batch_size });
+                let queue = net.device_queue();
+                let fps = lanes_fps(net, lanes, model, &img, &want);
+                println!(
+                    "lanes {model:<9} batch {:<4} lanes {lanes} (device queue {queue:?}): {fps:6.1} frames/s",
+                    batch_size.map_or("auto".to_string(), |b| b.to_string()),
+                );
+            }
+        }
+    }
 }

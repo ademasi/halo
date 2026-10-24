@@ -59,9 +59,30 @@ pub struct ModelSpec {
     /// Whisper-Small 439, Qwen2.5-1.5B 2496, Qwen2-VL-2B 3326).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_mb: Option<u64>,
+    /// Vision nets: requests the net works on at once, each on its own
+    /// thread with its own device buffers (a lane), so the chip computes one
+    /// frame while the host letterboxes the next and decodes the last.
+    /// Default [`DEFAULT_CONCURRENCY`]; 1 = one at a time. GenAI models
+    /// always run one request at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u32>,
+    /// Vision nets: HailoRT batch size. Default: HailoRT's (1 for
+    /// multi-context nets such as the YOLOs). Above 1 the scheduler runs up
+    /// to that many queued frames through each context before switching;
+    /// it needs `concurrency` at least as high to have them queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<u16>,
     #[serde(default)]
     pub aliases: Vec<String>,
 }
+
+/// Default `concurrency` of a vision net. A detection spends ~22 ms in the
+/// chip and its queue when run alone, of which the chip computes a third
+/// (hailortcli run2: YOLOv11s ~141 frames/s), so a few frames in flight keep
+/// it busy.
+pub const DEFAULT_CONCURRENCY: u32 = 4;
+/// Most lanes one vision net may have.
+pub const MAX_CONCURRENCY: u32 = 16;
 
 impl ModelSpec {
     pub fn new(id: &str, kind: ModelKind, hef: &str) -> Self {
@@ -73,7 +94,27 @@ impl ModelSpec {
             pinned: false,
             host_mb: None,
             device_mb: None,
+            concurrency: None,
+            batch_size: None,
             aliases: Vec::new(),
+        }
+    }
+
+    /// Requests the model works on at once: `concurrency` for a vision net
+    /// (1..=[`MAX_CONCURRENCY`]), 1 for everything else.
+    pub fn lanes(&self) -> usize {
+        if !self.kind.is_vision_net() {
+            return 1;
+        }
+        self.concurrency
+            .unwrap_or(DEFAULT_CONCURRENCY)
+            .clamp(1, MAX_CONCURRENCY) as usize
+    }
+
+    /// The HailoRT batch size to open a vision net with.
+    pub fn net_options(&self) -> halo_hailo::NetOptions {
+        halo_hailo::NetOptions {
+            batch_size: self.batch_size.filter(|&b| b > 0),
         }
     }
 }
@@ -198,6 +239,24 @@ impl Config {
                 Some(_) => {}
             }
         }
+        for m in &self.models {
+            let id = &m.id;
+            if !m.kind.is_vision_net() && (m.concurrency.is_some() || m.batch_size.is_some()) {
+                out.push(format!(
+                    "{id}: concurrency and batch_size apply to vision nets only, ignored"
+                ));
+                continue;
+            }
+            if let Some(n) = m.concurrency.filter(|n| !(1..=MAX_CONCURRENCY).contains(n)) {
+                out.push(format!(
+                    "{id}: concurrency {n} is outside 1..={MAX_CONCURRENCY}, using {}",
+                    m.lanes()
+                ));
+            }
+            if m.batch_size == Some(0) {
+                out.push(format!("{id}: batch_size 0 means HailoRT's default"));
+            }
+        }
         out
     }
 
@@ -318,6 +377,41 @@ mod tests {
         };
         assert_eq!(c.warnings().len(), 2);
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn concurrency_and_batch_size() {
+        let c: Config = serde_json::from_str(
+            r#"{"models":[
+                {"id":"d","kind":"detect","hef":"d.hef"},
+                {"id":"p","kind":"pose","hef":"p.hef","concurrency":2,"batch_size":4},
+                {"id":"one","kind":"detect","hef":"o.hef","concurrency":1},
+                {"id":"big","kind":"face","hef":"f.hef","concurrency":99,"batch_size":0},
+                {"id":"w","kind":"asr","hef":"w.hef","concurrency":4}
+            ]}"#,
+        )
+        .unwrap();
+        let lanes: Vec<usize> = c.models.iter().map(ModelSpec::lanes).collect();
+        assert_eq!(lanes, [DEFAULT_CONCURRENCY as usize, 2, 1, MAX_CONCURRENCY as usize, 1]);
+        let batch: Vec<Option<u16>> = c.models.iter().map(|m| m.net_options().batch_size).collect();
+        assert_eq!(batch, [None, Some(4), None, None, None]);
+        let warnings = c.warnings();
+        assert_eq!(warnings.len(), 3 + 3, "{warnings:?}"); // three defaults point nowhere
+        assert!(
+            warnings.iter().any(|w| w.starts_with("big: concurrency 99")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.starts_with("big: batch_size 0")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.starts_with("w: concurrency and batch_size")),
+            "{warnings:?}"
+        );
+        // Unset, they stay out of a written config.
+        let v = serde_json::to_value(&c.models[0]).unwrap();
+        assert!(v.get("concurrency").is_none() && v.get("batch_size").is_none(), "{v}");
     }
 
     #[test]

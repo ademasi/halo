@@ -6,20 +6,36 @@
 //! model of the task's kind serves it. `embed` takes a face crop; any image
 //! that is not already a 112×112 crop goes through the default face model
 //! first and its largest face is aligned.
+//!
+//! `"images": [...]` instead of `image` (multipart: `images` file parts)
+//! sends up to [`MAX_IMAGES`] at once and gets `{"results": [...]}`, one
+//! response per image in order. Each image is its own request to the model,
+//! one more at a time than the net has lanes, so they work on several of
+//! them at once. Such an image waits for room in a full queue (up to
+//! [`QUEUE_PATIENCE`]) instead of failing the request.
 
 use axum::extract::{FromRequest, Multipart, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, post};
+use std::time::Duration;
+
 use axum::{Json, Router};
-use halo_proto::{FacesResponse, ModelKind, VisionRequest, VisionTask};
+use futures::{StreamExt, TryStreamExt};
+use halo_proto::{FacesResponse, ModelKind, VisionRequest, VisionResults, VisionTask};
 use halo_vision::FACE_CROP;
 use image::RgbImage;
 
 use super::{Peer, error};
-use crate::manager::{Job, JobOutput, ManagerError};
+use crate::manager::{Job, JobHandle, JobOutput, ManagerError};
 use crate::state::AppState;
+
+/// Most images one request may carry.
+pub const MAX_IMAGES: usize = 16;
+/// How long an image of a multi-image request waits for room in a full
+/// queue before the request fails with 503.
+pub const QUEUE_PATIENCE: Duration = Duration::from_secs(30);
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -57,6 +73,11 @@ impl Fail {
     fn rejected(status: StatusCode, message: String) -> Self {
         Self(status, "invalid_request_error", message)
     }
+
+    /// The same failure, naming the image of a multi-image request.
+    fn at(self, i: usize) -> Self {
+        Self(self.0, self.1, format!("images[{i}]: {}", self.2))
+    }
 }
 
 impl From<ManagerError> for Fail {
@@ -81,8 +102,21 @@ enum Encoded {
 struct Input {
     model: Option<String>,
     image: Option<Encoded>,
+    images: Vec<Encoded>,
     threshold: Option<f32>,
     top_k: Option<u32>,
+}
+
+/// What every image of a request is run with.
+struct Params<'a> {
+    task: VisionTask,
+    state: &'a AppState,
+    peer: &'a str,
+    model: &'a str,
+    threshold: Option<f32>,
+    top_k: Option<u32>,
+    /// How long a job waits for room in a full queue (zero: refused at once).
+    patience: Duration,
 }
 
 async fn serve(task: VisionTask, state: &AppState, peer: String, req: Request) -> Result<serde_json::Value, Fail> {
@@ -97,17 +131,56 @@ async fn serve(task: VisionTask, state: &AppState, peer: String, req: Request) -
         Some(m) => m.to_owned(),
         None => default_model(state, task.model_kind())?,
     };
-    let mut image = decode(input.image.ok_or_else(|| Fail::bad_request("missing image"))?).await?;
-    if task == VisionTask::Embed && image.dimensions() != (FACE_CROP, FACE_CROP) {
-        image = align_largest_face(state, &peer, image).await?;
-    }
-    let job = Job::Vision {
+    let mut p = Params {
         task,
-        image,
+        state,
+        peer: &peer,
+        model: &model,
         threshold: input.threshold,
         top_k: input.top_k,
+        patience: Duration::ZERO,
     };
-    run(state, &model, job, peer).await
+    match (input.image, input.images.len()) {
+        (Some(image), 0) => one(&p, image).await,
+        (None, 0) => Err(Fail::bad_request("missing image")),
+        (Some(_), _) => Err(Fail::bad_request("send either image or images, not both")),
+        (None, n) if n > MAX_IMAGES => Err(Fail::bad_request(format!(
+            "{n} images in one request; at most {MAX_IMAGES}"
+        ))),
+        (None, _) => {
+            // One image more than the net has lanes: the next is decoded
+            // and queued while every lane works.
+            let in_flight = state.cfg.model(&model).map_or(1, |m| m.lanes()) + 1;
+            p.patience = QUEUE_PATIENCE;
+            let p = &p;
+            let results = futures::stream::iter(input.images.into_iter().enumerate())
+                .map(|(i, image)| async move { one(p, image).await.map_err(|f| f.at(i)) })
+                .buffered(in_flight)
+                .try_collect()
+                .await?;
+            serde_json::to_value(VisionResults { results }).map_err(|e| Fail::internal(e.to_string()))
+        }
+    }
+}
+
+/// Decode one image and run it: the task's response.
+async fn one(p: &Params<'_>, image: Encoded) -> Result<serde_json::Value, Fail> {
+    let mut image = decode(image).await?;
+    if p.task == VisionTask::Embed && image.dimensions() != (FACE_CROP, FACE_CROP) {
+        image = align_largest_face(p, image).await?;
+    }
+    let job = Job::Vision {
+        task: p.task,
+        image,
+        threshold: p.threshold,
+        top_k: p.top_k,
+    };
+    let handle = p
+        .state
+        .manager
+        .submit_waiting(p.model, job, p.peer.to_owned(), p.patience)
+        .await?;
+    output(handle).await
 }
 
 async fn read_input(state: &AppState, req: Request) -> Result<Input, Fail> {
@@ -122,7 +195,8 @@ async fn read_input(state: &AppState, req: Request) -> Result<Input, Fail> {
             .map_err(|e| Fail::rejected(e.status(), e.body_text()))?;
         return Ok(Input {
             model: r.model,
-            image: Some(Encoded::Base64(r.image)),
+            image: r.image.map(Encoded::Base64),
+            images: r.images.into_iter().map(Encoded::Base64).collect(),
             threshold: r.threshold,
             top_k: r.top_k,
         });
@@ -134,8 +208,17 @@ async fn read_input(state: &AppState, req: Request) -> Result<Input, Fail> {
     let mut input = Input::default();
     while let Some(field) = form.next_field().await.map_err(rejected)? {
         let name = field.name().unwrap_or_default().to_owned();
-        if name == "image" {
-            input.image = Some(Encoded::Bytes(field.bytes().await.map_err(rejected)?.to_vec()));
+        if name == "image" || name == "images" {
+            let bytes = Encoded::Bytes(field.bytes().await.map_err(rejected)?.to_vec());
+            if name == "image" {
+                input.image = Some(bytes);
+            } else if input.images.len() < MAX_IMAGES {
+                input.images.push(bytes);
+            } else {
+                return Err(Fail::bad_request(format!(
+                    "more than {MAX_IMAGES} images in one request"
+                )));
+            }
             continue;
         }
         let text = field.text().await.map_err(rejected)?;
@@ -178,16 +261,20 @@ async fn decode(image: Encoded) -> Result<RgbImage, Fail> {
 
 /// Find the largest face with the default face model and align it to the
 /// ArcFace crop.
-async fn align_largest_face(state: &AppState, peer: &str, image: RgbImage) -> Result<RgbImage, Fail> {
-    let face_model = default_model(state, ModelKind::Face)?;
+async fn align_largest_face(p: &Params<'_>, image: RgbImage) -> Result<RgbImage, Fail> {
+    let face_model = default_model(p.state, ModelKind::Face)?;
     let job = Job::Vision {
         task: VisionTask::Faces,
         image: image.clone(),
         threshold: None,
         top_k: None,
     };
-    let faces: FacesResponse = serde_json::from_value(run(state, &face_model, job, peer.to_owned()).await?)
-        .map_err(|e| Fail::internal(e.to_string()))?;
+    let manager = &p.state.manager;
+    let handle = manager
+        .submit_waiting(&face_model, job, p.peer.to_owned(), p.patience)
+        .await?;
+    let faces: FacesResponse =
+        serde_json::from_value(output(handle).await?).map_err(|e| Fail::internal(e.to_string()))?;
     let face = halo_vision::largest_face(&faces.faces).ok_or_else(|| {
         Fail(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -198,8 +285,8 @@ async fn align_largest_face(state: &AppState, peer: &str, image: RgbImage) -> Re
     Ok(halo_vision::align_face(&image, &face.landmarks))
 }
 
-async fn run(state: &AppState, model: &str, job: Job, peer: String) -> Result<serde_json::Value, Fail> {
-    let handle = state.manager.submit(model, job, peer).await?;
+/// Wait for a vision job's response body.
+async fn output(handle: JobHandle) -> Result<serde_json::Value, Fail> {
     match handle.finish().await {
         Ok(JobOutput::Vision(v)) => Ok(v),
         Ok(_) => Err(Fail::internal("the model returned a non-vision result")),
@@ -213,6 +300,7 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use halo_hailo::fake::{FAKE_POSE_HIDDEN, FAKE_POSE_SCORE};
+    use halo_proto::VisionResults;
     use halo_proto::{ClassifyResponse, DetectResponse, EmbedResponse, FacesResponse, POSE_KEYPOINTS, PoseResponse};
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
@@ -263,20 +351,28 @@ mod tests {
 
     /// `fields`: (name, value); `image` is sent as a file part.
     async fn post_multipart(path: &str, image: &[u8], fields: &[(&str, &str)]) -> (StatusCode, Value) {
+        post_files(path, &[("image", image)], fields).await
+    }
+
+    /// `files`: (part name, bytes), each sent as a file part after `fields`.
+    async fn post_files(path: &str, files: &[(&str, &[u8])], fields: &[(&str, &str)]) -> (StatusCode, Value) {
         let mut body = Vec::new();
         for (name, value) in fields {
             body.extend(
                 format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes(),
             );
         }
-        body.extend(
-            format!(
-                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-            )
-            .bytes(),
-        );
-        body.extend_from_slice(image);
-        body.extend(format!("\r\n--{BOUNDARY}--\r\n").bytes());
+        for (name, bytes) in files {
+            body.extend(
+                format!(
+                    "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"x.png\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend(b"\r\n");
+        }
+        body.extend(format!("--{BOUNDARY}--\r\n").bytes());
         let req = Request::post(path).header(CONTENT_TYPE, format!("multipart/form-data; boundary={BOUNDARY}"));
         send(req, Body::from(body)).await
     }
@@ -377,6 +473,66 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
         let (s, v) = post_json("/halo/vision/pose", json!({ "image": image, "threshold": -0.1 })).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+
+    #[tokio::test]
+    async fn several_images_get_one_result_each_in_order() {
+        let sizes = [(1280, 720), (64, 48), (300, 200)];
+        let images: Vec<String> = sizes.iter().map(|&(w, h)| STANDARD.encode(png(w, h))).collect();
+        let (s, v) = post_json("/halo/vision/detect", json!({ "images": images, "threshold": 0.7 })).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let r: VisionResults<DetectResponse> = serde_json::from_value(v).unwrap();
+        let got: Vec<(u32, u32)> = r.results.iter().map(|d| (d.width, d.height)).collect();
+        assert_eq!(got, sizes);
+        assert!(
+            r.results
+                .iter()
+                .all(|d| d.model == "yolov11s" && d.detections.len() == 1)
+        );
+
+        // Multipart: repeated `images` parts.
+        let (a, b) = (png(64, 48), png(32, 32));
+        let files: [(&str, &[u8]); 2] = [("images", &a), ("images", &b)];
+        let (s, v) = post_files("/halo/vision/pose", &files, &[("model", "yolov8s_pose")]).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let r: VisionResults<PoseResponse> = serde_json::from_value(v).unwrap();
+        let got: Vec<(&str, u32)> = r.results.iter().map(|p| (p.model.as_str(), p.width)).collect();
+        assert_eq!(got, [("yolov8s_pose", 64), ("yolov8s_pose", 32)]);
+
+        // Embed aligns each full image on its own; a crop goes straight in.
+        let images = [
+            STANDARD.encode(png(640, 480)),
+            STANDARD.encode(png(FACE_CROP, FACE_CROP)),
+        ];
+        let (s, v) = post_json("/halo/vision/embed", json!({ "images": images })).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let r: VisionResults<EmbedResponse> = serde_json::from_value(v).unwrap();
+        assert_eq!(r.results.len(), 2);
+        assert!(r.results.iter().all(|e| e.embedding.len() == 512));
+    }
+
+    #[tokio::test]
+    async fn bad_multi_image_requests() {
+        let image = STANDARD.encode(png(8, 8));
+        let cases = [
+            (json!({ "images": [] }), "missing image"),
+            (json!({ "image": image, "images": [image] }), "either image or images"),
+            (json!({ "images": vec![image.clone(); MAX_IMAGES + 1] }), "at most 16"),
+            (
+                json!({ "images": [image, STANDARD.encode(b"not an image")] }),
+                "images[1]: cannot decode image",
+            ),
+        ];
+        for (body, want) in cases {
+            let (s, v) = post_json("/halo/vision/detect", body).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.contains(want), "{msg}");
+        }
+        let png = png(8, 8);
+        let files: Vec<(&str, &[u8])> = vec![("images", &png[..]); MAX_IMAGES + 1];
+        let (s, v) = post_files("/halo/vision/detect", &files, &[]).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     }
 

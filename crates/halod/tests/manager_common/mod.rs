@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use halo_hailo::fake::{FakeDevice, FakeNet};
-use halo_hailo::{Asr, Device, DeviceInfo, Error, Finish, Frame, GenParams, GenStats, Llm, Net, Result, Tensor, Vlm};
+use halo_hailo::{
+    Asr, Device, DeviceInfo, Error, Finish, Frame, GenParams, GenStats, Llm, Net, NetOptions, Result, Tensor, Vlm,
+};
 use halo_proto::{Event, ModelKind, ModelState};
 use halod::Config;
 use halod::config::ModelSpec;
@@ -20,12 +22,18 @@ use tokio::sync::broadcast;
 /// LLMs that log `start <model> <tag>` / `end <model> <tag>` around each
 /// generation (tag = last message's content) and hold the model for
 /// `job_time`; a prompt of `panic` panics. Vision nets log `start <model>` /
-/// `end <model>` and hold for `job_time` too. Everything else is the fake
-/// backend.
+/// `end <model>` and hold for `job_time` too, and open any number of lanes.
+/// Everything else is the fake backend.
 pub struct TestDevice {
     pub log: Arc<Mutex<Vec<String>>>,
-    /// Open LLMs and nets (incremented on open, decremented on drop).
+    /// Open LLMs and nets (incremented on open, decremented on drop); a
+    /// net's further lanes are not counted here.
     pub live: Arc<AtomicI64>,
+    /// Open lanes beyond each net's first.
+    pub lanes: Arc<AtomicI64>,
+    /// Lanes inferring right now, and the most there ever were at once.
+    pub inferring: Arc<AtomicI64>,
+    pub most_inferring: Arc<AtomicI64>,
     pub opens: AtomicU32,
     /// Fail this many opens with `DeviceBusy` first.
     pub busy_opens: AtomicU32,
@@ -44,6 +52,9 @@ impl Default for TestDevice {
         Self {
             log: Arc::default(),
             live: Arc::default(),
+            lanes: Arc::default(),
+            inferring: Arc::default(),
+            most_inferring: Arc::default(),
             opens: AtomicU32::new(0),
             busy_opens: AtomicU32::new(0),
             open_error: None,
@@ -99,13 +110,16 @@ impl Device for TestDevice {
         FakeDevice.open_vlm(hef)
     }
 
-    fn open_net(&self, hef: &Path) -> Result<Box<dyn Net>> {
+    fn open_net(&self, hef: &Path, _o: &NetOptions) -> Result<Box<dyn Net>> {
         self.live.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(TestNet {
             name: hef.file_stem().unwrap().to_string_lossy().into_owned(),
             inner: FakeNet::for_hef(hef),
             log: self.log.clone(),
-            live: self.live.clone(),
+            open: self.live.clone(),
+            lanes: self.lanes.clone(),
+            inferring: self.inferring.clone(),
+            most_inferring: self.most_inferring.clone(),
             job_time: self.job_time,
         }))
     }
@@ -123,13 +137,17 @@ struct TestNet {
     name: String,
     inner: FakeNet,
     log: Arc<Mutex<Vec<String>>>,
-    live: Arc<AtomicI64>,
+    /// The counter this net or lane is counted in (`live` or `lanes`).
+    open: Arc<AtomicI64>,
+    lanes: Arc<AtomicI64>,
+    inferring: Arc<AtomicI64>,
+    most_inferring: Arc<AtomicI64>,
     job_time: Duration,
 }
 
 impl Drop for TestNet {
     fn drop(&mut self) {
-        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.open.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -138,10 +156,27 @@ impl Net for TestNet {
         self.inner.input_shape()
     }
 
+    fn open_lane(&self) -> Result<Box<dyn Net>> {
+        self.lanes.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(TestNet {
+            name: self.name.clone(),
+            inner: FakeNet { kind: self.inner.kind },
+            log: self.log.clone(),
+            open: self.lanes.clone(),
+            lanes: self.lanes.clone(),
+            inferring: self.inferring.clone(),
+            most_inferring: self.most_inferring.clone(),
+            job_time: self.job_time,
+        }))
+    }
+
     fn infer(&mut self, frame: &Frame) -> Result<Vec<Tensor>> {
+        let now = self.inferring.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_inferring.fetch_max(now, Ordering::SeqCst);
         self.log.lock().push(format!("start {}", self.name));
         std::thread::sleep(self.job_time);
         self.log.lock().push(format!("end {}", self.name));
+        self.inferring.fetch_sub(1, Ordering::SeqCst);
         self.inner.infer(frame)
     }
 }
@@ -219,11 +254,13 @@ pub fn llm_config(ids: &[&str]) -> Config {
     }
 }
 
-/// A detection job on a small blank image.
+/// A detection job on a blank image that fills the nets' 640×640 input
+/// across, so the letterbox only pads it: an upscale costs tens of ms in a
+/// debug build, and the timing tests run several at once.
 pub fn detect() -> halod::manager::Job {
     halod::manager::Job::Vision {
         task: halo_proto::VisionTask::Detect,
-        image: image::RgbImage::new(64, 48),
+        image: image::RgbImage::new(640, 480),
         threshold: None,
         top_k: None,
     }

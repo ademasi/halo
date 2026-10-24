@@ -1,5 +1,7 @@
-//! Model manager: the catalog, loading and unloading, one FIFO queue and OS
-//! thread per loaded model, and the request records the dashboard shows.
+//! Model manager: the catalog, loading and unloading, one FIFO queue per
+//! loaded model with one OS thread per lane (vision nets have
+//! `concurrency` lanes, every other model one), and the request records the
+//! dashboard shows.
 //!
 //! Models load on their first request. Vision nets unload when idle. ASR,
 //! LLM and VLM models (HailoRT GenAI) are never unloaded inside a running
@@ -267,6 +269,8 @@ struct Slot {
     device_mb: u64,
     state: ModelState,
     worker: Option<Worker>,
+    /// Requests its lanes are running.
+    running: u32,
     last_used: Option<u64>,
     loaded_since: Option<u64>,
     tok_per_s: Option<f32>,
@@ -274,10 +278,10 @@ struct Slot {
     max_context: Option<u32>,
 }
 
-/// The async side's handle on a model thread.
+/// The async side's handle on a model's threads.
 struct Worker {
     queue: Arc<Queue>,
-    /// Closed when the thread has exited (model released).
+    /// Closed when every lane's thread has exited (model released).
     exited: watch::Receiver<()>,
 }
 
@@ -344,6 +348,7 @@ impl Manager {
                     spec: spec.clone(),
                     hef,
                     worker: None,
+                    running: 0,
                     last_used: None,
                     loaded_since: None,
                     tok_per_s: None,
@@ -417,8 +422,23 @@ impl Manager {
     }
 
     /// Queue `job` on `model` (a catalog id, see [`Manager::resolve`]),
-    /// loading the model first if needed. Returns once the job is queued.
+    /// loading the model first if needed. Returns once the job is queued; a
+    /// full queue refuses it with [`ManagerError::QueueFull`].
     pub async fn submit(&self, model: &str, job: Job, peer: String) -> Result<JobHandle, ManagerError> {
+        self.submit_waiting(model, job, peer, Duration::ZERO).await
+    }
+
+    /// [`Manager::submit`], but a full queue is waited out for up to
+    /// `patience` before the job is refused. For the images of one request:
+    /// the earlier ones drain the queue the later ones wait for, and failing
+    /// the request would throw their results away.
+    pub async fn submit_waiting(
+        &self,
+        model: &str,
+        job: Job,
+        peer: String,
+        patience: Duration,
+    ) -> Result<JobHandle, ManagerError> {
         let inner = &self.inner;
         let kind = inner
             .kind_of(model)
@@ -450,7 +470,7 @@ impl Manager {
             abort,
         };
         let (inner, model) = (inner.clone(), model.to_owned());
-        detached(async move { inner.enqueue(&model, work).await }).await?;
+        detached(async move { inner.enqueue(&model, work, patience).await }).await?;
         Ok(JobHandle { id, events })
     }
 
@@ -774,6 +794,7 @@ impl Inner {
 
     fn job_started(&self, model: &str, id: &str) {
         self.with_slot(model, |s| {
+            s.running += 1;
             if s.state == ModelState::Ready {
                 s.state = ModelState::Busy;
             }
@@ -811,7 +832,8 @@ impl Inner {
 
     fn job_finished(&self, model: &str, tok_per_s: Option<f32>) {
         self.with_slot(model, |s| {
-            if s.state == ModelState::Busy {
+            s.running = s.running.saturating_sub(1);
+            if s.state == ModelState::Busy && s.running == 0 {
                 s.state = ModelState::Ready;
             }
             s.last_used = Some(now_ms());

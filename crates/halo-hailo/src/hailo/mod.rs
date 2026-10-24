@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{Asr, Device, DeviceInfo, Error, Llm, Net, Result, Vlm};
+use crate::{Asr, Device, DeviceInfo, Error, Llm, Net, NetOptions, Result, Vlm};
 
 pub(crate) const HALO_ERR_UNSUPPORTED: c_int = -2;
 pub(crate) const HALO_ERR_ABORTED: c_int = -3;
@@ -167,8 +167,8 @@ impl Device for HailoDevice {
         llm::open_vlm(&self.dev, hef)
     }
 
-    fn open_net(&self, hef: &Path) -> Result<Box<dyn Net>> {
-        net::open(&self.dev, hef)
+    fn open_net(&self, hef: &Path, o: &NetOptions) -> Result<Box<dyn Net>> {
+        net::open(&self.dev, hef, o)
     }
 
     /// Peak host RAM while the model loads, which is what the RAM guard

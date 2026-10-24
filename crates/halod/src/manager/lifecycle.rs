@@ -2,7 +2,7 @@
 //! vision nets and pinned models.
 
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use halo_hailo::Error;
 use halo_proto::{ModelState, RequestState, now_ms};
@@ -14,39 +14,60 @@ use super::queue::Queue;
 use super::worker::{self, Work};
 use super::{Inner, MAX_QUEUED, MAX_RETRY_DELAY, ManagerError, Worker};
 
+/// How often a job with patience looks for room in a full queue.
+const QUEUE_POLL: Duration = Duration::from_millis(10);
+
 impl Inner {
-    /// Load `model` if needed and append `work` to its queue.
-    pub(super) async fn enqueue(self: &Arc<Self>, model: &str, work: Work) -> Result<(), ManagerError> {
+    /// Load `model` if needed and append `work` to its queue. A full queue
+    /// refuses the job, at once or once it stayed full for `patience`.
+    pub(super) async fn enqueue(
+        self: &Arc<Self>,
+        model: &str,
+        work: Work,
+        patience: Duration,
+    ) -> Result<(), ManagerError> {
         let lock = self.lock_of(model)?;
-        let _guard = lock.lock().await;
-        if let Err(e) = self.load_locked(model).await {
-            self.finish_record(&work.id, RequestState::Failed, Some(e.to_string()), |_| {});
-            return Err(e);
-        }
-        if work.abort.load(std::sync::atomic::Ordering::Relaxed) || work.tx.is_closed() {
-            self.cancel_queued(model, work);
+        let deadline = Instant::now() + patience;
+        loop {
+            let guard = lock.lock().await;
+            if let Err(e) = self.load_locked(model).await {
+                self.finish_record(&work.id, RequestState::Failed, Some(e.to_string()), |_| {});
+                return Err(e);
+            }
+            if work.abort.load(std::sync::atomic::Ordering::Relaxed) || work.tx.is_closed() {
+                self.cancel_queued(model, work);
+                return Ok(());
+            }
+            let queued = self.queue_of(model).map_or(0, |q| q.len());
+            if queued >= MAX_QUEUED {
+                let restarting = self.restarting();
+                if restarting.is_none() && Instant::now() < deadline {
+                    drop(guard);
+                    tokio::time::sleep(QUEUE_POLL).await;
+                    continue;
+                }
+                let e = match restarting {
+                    Some(why) => ManagerError::Restarting(why),
+                    None => ManagerError::QueueFull {
+                        model: model.into(),
+                        queued,
+                    },
+                };
+                self.finish_record(&work.id, RequestState::Failed, Some(e.to_string()), |_| {});
+                return Err(e);
+            }
+            let pushed = match self.queue_of(model) {
+                Some(q) => q.push(work),
+                None => Err(Box::new(work)),
+            };
+            if let Err(work) = pushed {
+                let e = ManagerError::from(Error::Runtime(format!("model {model} is not running")));
+                self.finish_record(&work.id, RequestState::Failed, Some(e.to_string()), |_| {});
+                return Err(e);
+            }
+            self.emit_model(model);
             return Ok(());
         }
-        let queued = self.queue_of(model).map_or(0, |q| q.len());
-        if queued >= MAX_QUEUED {
-            let e = ManagerError::QueueFull {
-                model: model.into(),
-                queued,
-            };
-            self.finish_record(&work.id, RequestState::Failed, Some(e.to_string()), |_| {});
-            return Err(e);
-        }
-        let pushed = match self.queue_of(model) {
-            Some(q) => q.push(work),
-            None => Err(Box::new(work)),
-        };
-        if let Err(work) = pushed {
-            let e = ManagerError::from(Error::Runtime(format!("model {model} is not running")));
-            self.finish_record(&work.id, RequestState::Failed, Some(e.to_string()), |_| {});
-            return Err(e);
-        }
-        self.emit_model(model);
-        Ok(())
     }
 
     pub(super) async fn load(self: &Arc<Self>, id: &str) -> Result<(), ManagerError> {
@@ -116,12 +137,17 @@ impl Inner {
         let (ready_tx, ready_rx) = oneshot::channel();
         let (exit_tx, exit_rx) = watch::channel(());
         let queue = Arc::new(Queue::default());
+        let (lanes, net_options) = self
+            .with_slot(id, |s| (s.spec.lanes(), s.spec.net_options()))
+            .unwrap_or_default();
         let thread = worker::Thread {
             inner: Arc::downgrade(self),
             device: self.device.clone(),
             model: id.into(),
             kind,
             hef,
+            lanes,
+            net_options,
             ready: ready_tx,
             queue: queue.clone(),
             exited: exit_tx,
@@ -151,7 +177,16 @@ impl Inner {
                     s.device_mb = super::device_mb_estimate(&s.spec, &s.hef);
                 });
                 self.emit_model(id);
-                info!("loaded {id} in {:.1} s", t0.elapsed().as_secs_f32());
+                let secs = t0.elapsed().as_secs_f32();
+                if kind.is_vision_net() {
+                    let queue = opened
+                        .device_queue
+                        .map(|q| format!(", device queue {q}"))
+                        .unwrap_or_default();
+                    info!("loaded {id} in {secs:.1} s ({} lanes{queue})", opened.lanes);
+                } else {
+                    info!("loaded {id} in {secs:.1} s");
+                }
                 Ok(())
             }
             Err(e) => {
@@ -269,7 +304,7 @@ impl Inner {
         true
     }
 
-    /// Close the queue, let the thread finish what is queued, wait for it to
+    /// Close the queue, let the lanes finish what is queued, wait for them to
     /// release the model. The caller holds the model's lock.
     async fn unload_locked(&self, id: &str) {
         let worker = self
@@ -280,10 +315,11 @@ impl Inner {
         };
         self.set_state(id, ModelState::Unloading);
         queue.close();
-        // Err once the thread dropped its sender, i.e. has exited.
+        // Err once every lane's thread dropped its sender, i.e. has exited.
         let _ = exited.changed().await;
         self.with_slot(id, |s| {
             s.worker = None;
+            s.running = 0;
             s.loaded_since = None;
             s.frame_shape = None;
             s.max_context = None;

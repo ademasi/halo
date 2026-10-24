@@ -1,8 +1,18 @@
 // Classic vision nets through the InferModel API.
 //
-// A HaloNet is one HEF configured on the shared VDevice, with page-aligned
-// DMA buffers bound once at open. halo_net_infer copies the RGB frame in, runs
-// one frame through the scheduler and copies every output out as float32:
+// A net is one HEF configured on the shared VDevice. Each HaloNet is a lane
+// of it: its own page-aligned DMA buffers and bindings, bound once when the
+// lane opens, on a configured model shared by every lane of the net
+// (halo_net_open makes the first lane, halo_net_open_lane more). A lane is
+// used by one thread at a time; lanes may infer concurrently from different
+// threads. ConfiguredInferModel::run serializes the submission on its own
+// mutex and waits for its frame outside it, so the device queues and
+// pipelines the frames of several lanes (HailoRT 5.4.0,
+// ConfiguredInferModelBase::run; the hRPC client's run_async locks too). The
+// configured model is released with the last lane.
+//
+// halo_net_infer copies the RGB frame in, runs it through the scheduler and
+// copies every output out as float32:
 //  - ordinary outputs are dequantized by HailoRT (format type FLOAT32, from
 //    the HEF's UINT8 or UINT16, e.g. YOLOv8 pose keypoints), laid out as the
 //    HEF says (NHWC, or NC for vectors);
@@ -32,32 +42,68 @@ void check(hailo_status status, const char *what)
     if (status != HAILO_SUCCESS) throw hailort_error(status, what);
 }
 
-struct Output {
+struct OutputDesc {
     std::string name;
     uint32_t shape[3];
     bool nms;
-    Buffer buf;
+    size_t frame_size;
+};
+
+// What every lane of a net shares. Destroyed bottom-up: the configured model
+// before the model, the device last.
+struct Shared {
+    std::shared_ptr<VDevice> vdevice;
+    std::shared_ptr<InferModel> model;
+    ConfiguredInferModel configured;
+    hailo_3d_image_shape_t input_shape{};
+    size_t input_frame_size = 0;
+    std::vector<OutputDesc> outputs;
+    // Frames HailoRT queues for the net at once (0 if it did not say).
+    size_t queue_size = 0;
 };
 
 } // namespace
 
 struct HaloNet {
-    // Destroyed bottom-up: the bindings and configured model go before the
-    // buffers they map, and the device goes last.
-    std::shared_ptr<VDevice> vdevice;
+    // Destroyed bottom-up: the bindings go before the buffers they map, and
+    // the shared net (when this is its last lane) goes last.
+    std::shared_ptr<Shared> net;
     Buffer input;
-    std::vector<Output> outputs;
-    std::shared_ptr<InferModel> model;
-    ConfiguredInferModel configured;
+    std::vector<Buffer> outputs;
     ConfiguredInferModel::Bindings bindings;
-    hailo_3d_image_shape_t input_shape{};
 };
 
-extern "C" int halo_net_open(HaloDevice *dev, const char *hef, HaloNet **out, char *err, size_t err_len)
+namespace {
+
+// A lane of `shared`: buffers sized from the descriptors, bound once.
+std::unique_ptr<HaloNet> make_lane(std::shared_ptr<Shared> shared)
+{
+    auto lane = std::make_unique<HaloNet>();
+    lane->net = std::move(shared);
+    auto &net = *lane->net;
+    lane->bindings = net.configured.create_bindings().expect("create_bindings");
+    lane->input = Buffer::create(net.input_frame_size, BufferStorageParams::create_dma()).expect("input buffer");
+    check(lane->bindings.input().expect("input binding").set_buffer(MemoryView(lane->input)), "bind input");
+    lane->outputs.reserve(net.outputs.size());
+    for (const auto &o : net.outputs) {
+        lane->outputs.push_back(Buffer::create(o.frame_size, BufferStorageParams::create_dma()).expect("output buffer"));
+        check(lane->bindings.output(o.name).expect("output binding").set_buffer(MemoryView(lane->outputs.back())),
+            "bind output");
+    }
+    return lane;
+}
+
+} // namespace
+
+// `batch_size` 0 leaves the batch to HailoRT (1 for multi-context nets);
+// above 1 the scheduler runs up to that many queued frames through each
+// context of a multi-context net before switching.
+extern "C" int halo_net_open(HaloDevice *dev, const char *hef, uint16_t batch_size, HaloNet **out, char *err,
+    size_t err_len)
 {
     *out = nullptr;
     return halo::guard(err, err_len, [&] {
-        auto net = std::make_unique<HaloNet>();
+        auto net = std::make_shared<Shared>();
         net->vdevice = dev->vdevice;
         net->model = net->vdevice->create_infer_model(hef).expect("create_infer_model");
         if (net->model->inputs().size() != 1) {
@@ -77,15 +123,15 @@ extern "C" int halo_net_open(HaloDevice *dev, const char *hef, HaloNet **out, ch
             stream.set_format_type(HAILO_FORMAT_TYPE_FLOAT32);
             if (stream.is_nms()) stream.set_format_order(HAILO_FORMAT_ORDER_HAILO_NMS_BY_CLASS);
         }
+        if (batch_size > 0) net->model->set_batch_size(batch_size);
 
         net->configured = net->model->configure().expect("configure");
-        net->bindings = net->configured.create_bindings().expect("create_bindings");
-
-        net->input = Buffer::create(in.get_frame_size(), BufferStorageParams::create_dma()).expect("input buffer");
+        auto queue_size = net->configured.get_async_queue_size();
+        net->queue_size = queue_size ? *queue_size : 0;
+        net->input_frame_size = in.get_frame_size();
         net->outputs.reserve(net->model->outputs().size());
-        check(net->bindings.input().expect("input binding").set_buffer(MemoryView(net->input)), "bind input");
         for (auto &o : net->model->outputs()) {
-            Output desc{o.name(), {}, o.is_nms(), Buffer::create(o.get_frame_size(), BufferStorageParams::create_dma()).expect("output buffer")};
+            OutputDesc desc{o.name(), {}, o.is_nms(), o.get_frame_size()};
             if (desc.nms) {
                 auto nms = o.get_nms_shape().expect("nms shape");
                 desc.shape[0] = nms.number_of_classes;
@@ -98,11 +144,18 @@ extern "C" int halo_net_open(HaloDevice *dev, const char *hef, HaloNet **out, ch
                 desc.shape[2] = s.features;
             }
             net->outputs.push_back(std::move(desc));
-            auto &bound = net->outputs.back();
-            check(net->bindings.output(bound.name).expect("output binding").set_buffer(MemoryView(bound.buf)),
-                "bind output");
         }
-        *out = net.release();
+        *out = make_lane(std::move(net)).release();
+        return 0;
+    });
+}
+
+// Another lane of the net `net` belongs to, with buffers of its own.
+extern "C" int halo_net_open_lane(const HaloNet *net, HaloNet **out, char *err, size_t err_len)
+{
+    *out = nullptr;
+    return halo::guard(err, err_len, [&] {
+        *out = make_lane(net->net).release();
         return 0;
     });
 }
@@ -114,14 +167,20 @@ extern "C" void halo_net_close(HaloNet *net)
 
 extern "C" void halo_net_input_shape(const HaloNet *net, uint32_t *h, uint32_t *w, uint32_t *c)
 {
-    *h = net->input_shape.height;
-    *w = net->input_shape.width;
-    *c = net->input_shape.features;
+    *h = net->net->input_shape.height;
+    *w = net->net->input_shape.width;
+    *c = net->net->input_shape.features;
 }
 
 extern "C" size_t halo_net_output_count(const HaloNet *net)
 {
-    return net->outputs.size();
+    return net->net->outputs.size();
+}
+
+// Frames HailoRT queues for the net at once; 0 if unknown.
+extern "C" size_t halo_net_queue_size(const HaloNet *net)
+{
+    return net->net->queue_size;
 }
 
 // Output `i`: name, shape ([classes, max_boxes, 5] for NMS, else [h, w, c])
@@ -129,36 +188,39 @@ extern "C" size_t halo_net_output_count(const HaloNet *net)
 extern "C" int halo_net_output_info(const HaloNet *net, size_t i, char *name, size_t name_len, uint32_t *shape,
     int *is_nms, size_t *floats)
 {
-    if (i >= net->outputs.size()) return HALO_ERR_OTHER;
-    const auto &o = net->outputs[i];
+    const auto &outputs = net->net->outputs;
+    if (i >= outputs.size()) return HALO_ERR_OTHER;
+    const auto &o = outputs[i];
     halo::set_err(name, name_len, o.name);
     std::memcpy(shape, o.shape, sizeof o.shape);
     *is_nms = o.nms ? 1 : 0;
-    *floats = o.buf.size() / sizeof(float);
+    *floats = o.frame_size / sizeof(float);
     return 0;
 }
 
 // `rgb` must be exactly the input frame (h * w * 3 bytes); `outs[i]` must hold
-// the float count halo_net_output_info reported for output i.
-extern "C" int halo_net_infer(HaloNet *net, const uint8_t *rgb, size_t rgb_len, float *const *outs,
+// the float count halo_net_output_info reported for output i. Lanes of one
+// net may call this at the same time; one lane may not.
+extern "C" int halo_net_infer(HaloNet *lane, const uint8_t *rgb, size_t rgb_len, float *const *outs,
     const size_t *out_lens, size_t n_outs, char *err, size_t err_len)
 {
     return halo::guard(err, err_len, [&] {
-        if (rgb_len != net->input.size() || n_outs != net->outputs.size()) {
+        if (rgb_len != lane->input.size() || n_outs != lane->outputs.size()) {
             halo::set_err(err, err_len, "input or output buffers do not match the net");
             return HALO_ERR_OTHER;
         }
         for (size_t i = 0; i < n_outs; i++) {
-            if (out_lens[i] * sizeof(float) != net->outputs[i].buf.size()) {
+            if (out_lens[i] * sizeof(float) != lane->outputs[i].size()) {
                 halo::set_err(err, err_len, "output buffer size mismatch");
                 return HALO_ERR_OTHER;
             }
         }
-        std::memcpy(net->input.data(), rgb, rgb_len);
-        check(net->configured.wait_for_async_ready(INFER_TIMEOUT), "wait_for_async_ready");
-        check(net->configured.run(net->bindings, INFER_TIMEOUT), "run");
+        std::memcpy(lane->input.data(), rgb, rgb_len);
+        // run() waits for room in the net's queue, submits under the model's
+        // own lock and waits for this frame outside it.
+        check(lane->net->configured.run(lane->bindings, INFER_TIMEOUT), "run");
         for (size_t i = 0; i < n_outs; i++) {
-            std::memcpy(outs[i], net->outputs[i].buf.data(), net->outputs[i].buf.size());
+            std::memcpy(outs[i], lane->outputs[i].data(), lane->outputs[i].size());
         }
         return 0;
     });

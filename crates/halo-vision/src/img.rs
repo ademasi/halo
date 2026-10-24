@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use halo_hailo::Frame;
@@ -24,10 +26,20 @@ pub fn decode_base64(s: &str) -> Result<Vec<u8>, VisionError> {
             .ok_or_else(|| VisionError::Base64("data URI without ','".into()))?,
         None => s,
     };
-    let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    // Most clients send one unbroken line; copy only to strip line breaks.
+    let clean: Cow<str> = if payload.bytes().any(|b| b.is_ascii_whitespace() || !b.is_ascii()) {
+        payload
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .into()
+    } else {
+        payload.into()
+    };
+    let clean = clean.as_bytes();
     STANDARD
-        .decode(&clean)
-        .or_else(|_| STANDARD_NO_PAD.decode(&clean))
+        .decode(clean)
+        .or_else(|_| STANDARD_NO_PAD.decode(clean))
         .map_err(|e| VisionError::Base64(e.to_string()))
 }
 
@@ -69,7 +81,13 @@ pub fn letterbox(img: &RgbImage, w: u32, h: u32) -> (RgbImage, Letterbox) {
     let scale = (w as f32 / sw as f32).min(h as f32 / sh as f32);
     let nw = ((sw as f32 * scale).round() as u32).clamp(1, w);
     let nh = ((sh as f32 * scale).round() as u32).clamp(1, h);
-    let resized = resize(img, nw, nh);
+    // A frame that already fits one side (640×360 into 640×640) is only
+    // padded.
+    let resized = if (nw, nh) == (sw, sh) {
+        Cow::Borrowed(img)
+    } else {
+        Cow::Owned(resize(img, nw, nh))
+    };
     let (pad_x, pad_y) = ((w - nw) / 2, (h - nh) / 2);
     let mut canvas = vec![114u8; (w * h * 3) as usize];
     let (row, stride, offset) = (nw as usize * 3, w as usize * 3, pad_x as usize * 3);
@@ -179,5 +197,23 @@ mod tests {
         assert_eq!((lb.pad_x, lb.pad_y), (0.0, 16.0));
         assert_eq!(lb.box_to_src([0.0, 16.0, 64.0, 48.0]), [0.0, 0.0, 200.0, 100.0]);
         assert_eq!(lb.to_src(-5.0, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn letterbox_of_a_fitting_frame_only_pads() {
+        let img = RgbImage::from_fn(64, 36, |x, y| Rgb([x as u8, y as u8, 7]));
+        let (out, lb) = letterbox(&img, 64, 64);
+        assert_eq!((lb.scale, lb.pad_x, lb.pad_y), (1.0, 0.0, 14.0));
+        assert_eq!(out.get_pixel(0, 13), &Rgb([114; 3]));
+        assert_eq!(out.get_pixel(5, 14 + 3), &Rgb([5, 3, 7]));
+        assert_eq!(out.get_pixel(63, 50), &Rgb([114; 3]));
+    }
+
+    #[test]
+    fn base64_with_line_breaks() {
+        let b64 = STANDARD.encode([1u8, 2, 3, 4, 5, 6, 7]);
+        let wrapped = format!("{}\r\n{}\n", &b64[..4], &b64[4..]);
+        assert_eq!(decode_base64(&wrapped).unwrap(), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(decode_base64(b64.trim_end_matches('=')).unwrap(), [1, 2, 3, 4, 5, 6, 7]);
     }
 }

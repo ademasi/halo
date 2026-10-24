@@ -38,7 +38,8 @@ pub fn data_uri(path: &Path) -> anyhow::Result<String> {
 fn request(image: &Path, model: Option<String>, threshold: Option<f32>) -> anyhow::Result<VisionRequest> {
     Ok(VisionRequest {
         model,
-        image: data_uri(image)?,
+        image: Some(data_uri(image)?),
+        images: Vec::new(),
         threshold,
         top_k: None,
     })

@@ -117,6 +117,8 @@ A model entry:
 | `pinned` | `false` | load at start and never unload for idleness or room; a pinned ASR/LLM/VLM also keeps halod from its idle restart, so every GenAI model loaded meanwhile stays too |
 | `host_mb` | 400 for llm/vlm, else HEF size + 100 | host RAM the load peaks at, for the RAM guard |
 | `device_mb` | HEF size × 1.1 + 30 | Hailo memory the model takes, for the dashboard estimate |
+| `concurrency` | `4` | vision nets: requests the net works on at once (each with its own device buffers, so the chip pipelines their frames); `1` = one at a time. GenAI models always take one at a time |
+| `batch_size` | HailoRT's (1 for multi-context nets) | vision nets: frames the scheduler runs through each context of a multi-context net before switching (it batches what is queued, up to this); wants `concurrency` at least as high |
 | `aliases` | `[]` | other names that select this model |
 
 Ids and aliases must be unique, case-insensitively.
@@ -225,7 +227,7 @@ Base URL `http://<hailo-host>:8840`. Every route but `/health` wants `Authorizat
 | `POST /v1/messages/count_tokens` | Anthropic SDK | counts the tools too |
 | `GET /api/ps` | Ollama's shape, as flm-transcribe reads it | loaded language models, the default chat model first |
 | `GET /health` | flm-transcribe | `{"status":"ok"}`; `"npu_available": false` while the device does not open |
-| `POST /halo/vision/{detect,pose,faces,embed,classify}` | halo | JSON `{"image": base64 or data: URI, "model"?, "threshold"?, "top_k"?}` or multipart `image` |
+| `POST /halo/vision/{detect,pose,faces,embed,classify}` | halo | JSON `{"image": base64 or data: URI, "model"?, "threshold"?, "top_k"?}` or multipart `image`; `"images": [...]` (multipart: `images` parts, up to 16) → `{"results": [...]}`, one response per image, in order |
 | `GET /halo/status`, `GET /halo/events` (SSE) | halo | what the dashboard shows |
 | `POST /halo/models/{id}/{load,unload,pull}`, `POST /halo/requests/{id}/abort` | halo | unloading a GenAI model → 202 and a restart |
 
@@ -255,6 +257,8 @@ Known differences from the real APIs:
   144 tokens (frames are 512×288).
 - **One language model at a time.** Qwen3-VL-2B answers text and images. A request for another
   LLM while it is loaded gets 409; unload first.
+- **One request at a time per GenAI model**; the rest queue (at most 32, then 503). A vision net
+  works on `concurrency` requests at once (4) and queues the rest the same way.
 - **First-request load times:** Qwen3-VL ~13 s, Whisper-Small ~3 s, vision nets < 0.5 s (pose
   nets 0.7–0.8 s).
 - **Restart instead of unload.** On the 10H, an LLM/VLM opened after another one was closed in
@@ -297,6 +301,14 @@ Against a real halod, with timings (checks shapes, not words):
 ```sh
 HALO_URL=http://<hailo-host>:8840 HALO_TOKEN=… uv run --no-project --with anthropic --with openai \
     python tests/contract/real_chip.py [image.jpg]
+```
+
+Vision throughput against a running halod, at several concurrency levels (frames/s, latency
+percentiles, halod's own `ms`; standard library only):
+
+```sh
+HALO_URL=http://<hailo-host>:8840 HALO_TOKEN=… python3 tests/bench/vision_bench.py \
+    --image frame.jpg --model yolov11s --clients 1,6,12 --seconds 10 [--batch 4]
 ```
 
 Device tests run on the Hailo host with halod stopped, and are `#[ignore]`d unless asked for.

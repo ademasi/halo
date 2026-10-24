@@ -1,7 +1,7 @@
 //! Model manager behaviour on scripted and fake devices: aliasing, queueing,
-//! the one-LLM rule, restarts instead of GenAI unloads, idle unload of vision
-//! nets, the RAM guard, abort, panics, device health and pinned-model
-//! retries.
+//! vision lanes, the one-LLM rule, restarts instead of GenAI unloads, idle
+//! unload of vision nets, the RAM guard, abort, panics, device health and
+//! pinned-model retries.
 
 mod manager_common;
 
@@ -74,6 +74,75 @@ async fn one_job_at_a_time_per_model_fifo_and_models_run_concurrently() {
     );
     let pos = |entry: &str| log.iter().position(|l| l == entry).unwrap();
     assert!(pos("start yolo1") < pos("end a a1"), "the net ran alongside a: {log:?}");
+}
+
+#[tokio::test]
+async fn a_vision_net_runs_concurrency_requests_at_once_genai_one() {
+    let device = Arc::new(TestDevice {
+        job_time: Duration::from_millis(300),
+        ..TestDevice::default()
+    });
+    let mut cfg = llm_config(&["a"]);
+    cfg.models[0].concurrency = Some(4); // ignored: GenAI runs one at a time
+    cfg.models[2].concurrency = Some(1); // yolo2
+    let (m, _) = manager(cfg, device.clone(), test_options());
+    m.load("yolo1").await.unwrap();
+    assert_eq!(device.lanes.load(Ordering::SeqCst), 3, "yolo1 has 4 lanes");
+
+    // Four requests run together on yolo1's four lanes.
+    let t0 = std::time::Instant::now();
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        handles.push(m.submit("yolo1", detect(), "t".into()).await.unwrap());
+    }
+    for h in handles {
+        h.finish().await.unwrap();
+    }
+    assert_eq!(device.most_inferring.load(Ordering::SeqCst), 4);
+    assert!(t0.elapsed() < Duration::from_millis(1100), "{:?}", t0.elapsed());
+
+    // The net stays busy until its last running request ends.
+    let first = m.submit("yolo1", detect(), "t".into()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let second = m.submit("yolo1", detect(), "t".into()).await.unwrap();
+    first.finish().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(state_of(&m, "yolo1"), ModelState::Busy, "the second still runs");
+    second.finish().await.unwrap();
+    assert_eq!(state_of(&m, "yolo1"), ModelState::Ready);
+
+    // Closing the net closes every lane.
+    m.unload("yolo1").await.unwrap();
+    assert_eq!(device.lanes.load(Ordering::SeqCst), 0);
+    assert_eq!(device.live.load(Ordering::SeqCst), 0);
+
+    // concurrency 1, and any GenAI model: one at a time, in order.
+    device.log.lock().clear();
+    device.most_inferring.store(0, Ordering::SeqCst);
+    let mut handles = Vec::new();
+    for tag in ["a1", "a2"] {
+        handles.push(m.submit("a", chat(tag), "t".into()).await.unwrap());
+    }
+    for _ in 0..2 {
+        handles.push(m.submit("yolo2", detect(), "t".into()).await.unwrap());
+    }
+    for h in handles {
+        h.finish().await.unwrap();
+    }
+    assert_eq!(device.lanes.load(Ordering::SeqCst), 0, "yolo2 has one lane");
+    assert_eq!(device.most_inferring.load(Ordering::SeqCst), 1);
+    let log = device.log.lock().clone();
+    let only = |what: &str| -> Vec<String> { log.iter().filter(|l| l.contains(what)).cloned().collect() };
+    assert_eq!(
+        only(" a "),
+        ["start a a1", "end a a1", "start a a2", "end a a2"],
+        "{log:?}"
+    );
+    assert_eq!(
+        only("yolo2"),
+        ["start yolo2", "end yolo2", "start yolo2", "end yolo2"],
+        "{log:?}"
+    );
 }
 
 #[tokio::test]
@@ -452,6 +521,44 @@ async fn a_full_queue_answers_503() {
     for h in &handles {
         m.abort(&h.id);
     }
+}
+
+#[tokio::test]
+async fn a_patient_job_waits_out_a_full_queue() {
+    let device = Arc::new(TestDevice {
+        job_time: Duration::from_millis(200),
+        ..TestDevice::default()
+    });
+    let (m, _) = manager(llm_config(&["a"]), device, test_options());
+    let mut handles = Vec::new();
+    for i in 0..=halod::manager::MAX_QUEUED {
+        handles.push(m.submit("a", chat(&i.to_string()), "t".into()).await.unwrap());
+    }
+    wait_for("a full queue", LONG, || {
+        m.models()
+            .iter()
+            .any(|i| i.id == "a" && i.queue_len as usize == halod::manager::MAX_QUEUED)
+    })
+    .await;
+    let err = m.submit("a", chat("impatient"), "t".into()).await.err().unwrap();
+    assert!(matches!(err, ManagerError::QueueFull { .. }), "{err:?}");
+    // Room comes when the running job ends; the patient one takes it.
+    let t0 = std::time::Instant::now();
+    let patient = m.submit_waiting("a", chat("patient"), "t".into(), LONG).await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    // Patience runs out while the queue stays full.
+    let err = m
+        .submit_waiting("a", chat("late"), "t".into(), Duration::from_millis(20))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, ManagerError::QueueFull { .. }), "{err:?}");
+    for h in &handles {
+        m.abort(&h.id);
+    }
+    patient.finish().await.unwrap();
+    let late = m.status().recent.into_iter().find(|r| r.state == RequestState::Failed);
+    assert!(late.is_some_and(|r| r.error.unwrap().contains("requests waiting")));
 }
 
 #[tokio::test]

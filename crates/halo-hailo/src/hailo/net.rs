@@ -1,11 +1,12 @@
-//! Classic vision nets over the InferModel API (`cpp/net.cc`).
+//! Classic vision nets over the InferModel API (`cpp/net.cc`). Every
+//! [`HailoNet`] is one lane of a configured net.
 
 use std::ffi::{CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use super::{DevicePtr, ErrBuf, HaloDevice, c_buf_string};
-use crate::{Error, Frame, Net, Result, Tensor};
+use crate::{Error, Frame, Net, NetOptions, Result, Tensor};
 
 /// Opaque C++ `HaloNet`.
 #[repr(C)]
@@ -17,11 +18,14 @@ unsafe extern "C" {
     fn halo_net_open(
         dev: *mut HaloDevice,
         hef: *const c_char,
+        batch_size: u16,
         out: *mut *mut HaloNet,
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
+    fn halo_net_open_lane(net: *const HaloNet, out: *mut *mut HaloNet, err: *mut c_char, err_len: usize) -> c_int;
     fn halo_net_close(net: *mut HaloNet);
+    fn halo_net_queue_size(net: *const HaloNet) -> usize;
     fn halo_net_input_shape(net: *const HaloNet, h: *mut u32, w: *mut u32, c: *mut u32);
     fn halo_net_output_count(net: *const HaloNet) -> usize;
     fn halo_net_output_info(
@@ -45,6 +49,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+#[derive(Clone)]
 struct Output {
     name: String,
     shape: Vec<u32>,
@@ -57,25 +62,29 @@ struct HailoNet {
     outputs: Vec<Output>,
 }
 
-// SAFETY: the C++ net is only ever used by the one model thread that owns
-// this value; HailoRT objects are not tied to the thread that created them.
+// SAFETY: a lane is only ever used by the one model thread that owns this
+// value; HailoRT objects are not tied to the thread that created them, and
+// the configured model the lanes share may be run from several threads
+// (cpp/net.cc).
 unsafe impl Send for HailoNet {}
 
 impl Drop for HailoNet {
     fn drop(&mut self) {
-        // SAFETY: created by halo_net_open, closed exactly once.
+        // SAFETY: created by halo_net_open or halo_net_open_lane, closed
+        // exactly once.
         unsafe { halo_net_close(self.raw) }
     }
 }
 
-pub(super) fn open(dev: &DevicePtr, hef: &Path) -> Result<Box<dyn Net>> {
+pub(super) fn open(dev: &DevicePtr, hef: &Path, o: &NetOptions) -> Result<Box<dyn Net>> {
     if !hef.is_file() {
         return Err(Error::Hef(format!("{} not found", hef.display())));
     }
     let path = CString::new(hef.as_os_str().as_bytes()).map_err(|_| Error::Hef("path contains NUL".into()))?;
     let (mut raw, mut err) = (std::ptr::null_mut(), ErrBuf::new());
+    let batch_size = o.batch_size.unwrap_or(0);
     // SAFETY: valid device, NUL-terminated path; raw receives an owned pointer.
-    let status = unsafe { halo_net_open(dev.as_ptr(), path.as_ptr(), &mut raw, err.ptr(), err.len()) };
+    let status = unsafe { halo_net_open(dev.as_ptr(), path.as_ptr(), batch_size, &mut raw, err.ptr(), err.len()) };
     err.check(status)?;
     let mut net = HailoNet {
         raw,
@@ -126,6 +135,24 @@ fn tensor_shape([h, w, c]: [u32; 3], nms: bool) -> Vec<u32> {
 impl Net for HailoNet {
     fn input_shape(&self) -> (u32, u32, u32) {
         self.input
+    }
+
+    fn open_lane(&self) -> Result<Box<dyn Net>> {
+        let (mut raw, mut err) = (std::ptr::null_mut(), ErrBuf::new());
+        // SAFETY: valid net; raw receives an owned pointer.
+        let status = unsafe { halo_net_open_lane(self.raw, &mut raw, err.ptr(), err.len()) };
+        err.check(status)?;
+        Ok(Box::new(HailoNet {
+            raw,
+            input: self.input,
+            outputs: self.outputs.clone(),
+        }))
+    }
+
+    fn device_queue(&self) -> Option<usize> {
+        // SAFETY: valid net.
+        let n = unsafe { halo_net_queue_size(self.raw) };
+        (n > 0).then_some(n)
     }
 
     fn infer(&mut self, frame: &Frame) -> Result<Vec<Tensor>> {
@@ -229,7 +256,9 @@ mod tests {
             ),
         ];
         for (model, input, outputs) in expect {
-            let mut net = dev.open_net(Path::new(&format!("{dir}/{model}.hef"))).unwrap();
+            let mut net = dev
+                .open_net(Path::new(&format!("{dir}/{model}.hef")), &NetOptions::default())
+                .unwrap();
             assert_eq!(net.input_shape(), input, "{model}");
             let (h, w, c) = input;
             let frame = Frame {

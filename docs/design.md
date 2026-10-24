@@ -24,6 +24,7 @@ crates/halod         the server (tokio + axum)
 crates/halo          the client (tokio + reqwest + ratatui + crossterm)
 deploy/halod.service systemd user unit
 tests/contract       the official anthropic/openai SDKs and flm-transcribe against halod --fake
+tests/bench          vision throughput and latency under concurrent clients, against a halod
 ```
 
 Everything builds and every test passes without the `hailo` feature, on any Linux machine, using
@@ -32,8 +33,8 @@ the fake backend. Only the Hailo host builds with `--features hailo`.
 ## 2. Backend contract (`halo-hailo`)
 
 HailoRT objects are blocking and not `Sync`. The model manager gives every loaded model its own
-OS thread and only touches it from there, so the model traits are `Send` but not `Sync`. These
-traits are all `halod` sees of the hardware:
+OS thread (a vision net one per lane) and only touches it from there, so the model traits are
+`Send` but not `Sync`. These traits are all `halod` sees of the hardware:
 
 ```rust
 pub trait Device: Send + Sync {            // one per process, shared by every model thread
@@ -42,7 +43,7 @@ pub trait Device: Send + Sync {            // one per process, shared by every m
     fn open_asr(&self, hef: &Path) -> Result<Box<dyn Asr>>;
     fn open_llm(&self, hef: &Path) -> Result<Box<dyn Llm>>;
     fn open_vlm(&self, hef: &Path) -> Result<Box<dyn Vlm>>;
-    fn open_net(&self, hef: &Path) -> Result<Box<dyn Net>>;   // classic vision, InferModel API
+    fn open_net(&self, hef: &Path, o: &NetOptions) -> Result<Box<dyn Net>>;  // classic vision, InferModel API
     fn host_mb_estimate(&self, hef: &Path) -> u64;            // RAM peak of a load
     fn lost(&self) -> bool;                // the runtime lost the device for good
     fn memory_mb(&self) -> Option<u64>;    // the accelerator's own memory
@@ -67,9 +68,11 @@ pub trait Vlm: Llm {
                        -> Result<GenStats>;
 }
 
-pub trait Net: Send {
+pub trait Net: Send {                       // a vision net, or one lane of it
     fn input_shape(&self) -> (u32, u32, u32);
     fn infer(&mut self, frame: &Frame) -> Result<Vec<Tensor>>;   // dequantized outputs
+    fn open_lane(&self) -> Result<Box<dyn Net>>;   // the same loaded net, buffers of its own
+    fn device_queue(&self) -> Option<usize>;       // frames the device queues for the net
 }
 ```
 
@@ -94,11 +97,17 @@ prompt rendering and token counting live in Rust:
 - Vision nets get every output as FLOAT32, so HailoRT dequantizes the HEF's UINT8 and UINT16
   outputs alike (YOLOv8 pose keypoints are UINT16); NMS outputs come as
   `HAILO_NMS_BY_CLASS`.
+- A vision net is one configured InferModel shared by its lanes; each lane has its own DMA
+  buffers and bindings and is used by one thread. `ConfiguredInferModel::run` locks only to
+  wait for room in the net's queue and submit, then waits for its frame unlocked, so lanes on
+  several threads keep several frames in the chip (§6). `NetOptions::batch_size` goes to
+  `InferModel::set_batch_size`.
 
 **Fake backend.** Deterministic and fast. ASR returns `"fake segment N"` for every 10 s window
 that is not silent; the LLM streams the last message's words reversed (or a `<tool_call>` to the
 first tool when tools are given); the VLM has 512×288 frames and answers `"fake image WxH"`; nets
-return fixed tensors in the real output layouts. `HALO_FAKE_DELAY_MS` slows every step down.
+return fixed tensors in the real output layouts and open any number of lanes.
+`HALO_FAKE_DELAY_MS` slows every step down.
 `halod --fake` serves it, which is what the contract tests and the client tests run against.
 
 ## 3. Model manager
@@ -116,9 +125,13 @@ Model states: `absent` (no file), `downloading`, `unloaded`, `loading`, `ready`,
 - **Load on first use.** Nothing loads at start (unless `pinned`). A request for an unloaded
   model loads it and waits; the client shows a `loading model` row meanwhile. One load runs at
   a time so the RAM guard sees the previous load's cost.
-- **Queues.** One FIFO queue and one thread per loaded model, one request at a time per model,
-  at most 32 waiting (then 503). Requests to different models run concurrently; the Hailo
-  scheduler shares the chip.
+- **Queues.** One FIFO queue per loaded model, at most 32 waiting (then 503). An ASR, LLM or
+  VLM takes one request at a time, on one thread. A vision net has `concurrency` lanes (4 by
+  default), each a thread with its own device buffers that takes the next request from the
+  queue and runs it end to end (letterbox, inference, decoding): while the chip works on one
+  lane's frame the others prepare theirs or decode their outputs, and their frames wait in the
+  device's queue rather than behind the host. A model is `busy` while any of its lanes runs.
+  Requests to different models run concurrently; the Hailo scheduler shares the chip.
 - **Aliases.** Any `gpt-*`, `claude-*` or unknown chat model name maps to `default_chat`, or to
   `default_vlm` when the request carries images. `whisper-1` and `whisper-v3` map to
   Whisper-Small.
@@ -218,6 +231,14 @@ or multipart `image`. Inputs are letterboxed to the net; results are in original
   reduced to its largest face, aligned to 112×112.
 - `POST /halo/vision/classify` → `{"top":[{"label","class_id","score"}]}` (ImageNet labels; no
   classifier ships in the seed catalog).
+
+`"images": [...]` instead of `image` (multipart: repeated `images` parts) sends up to 16 images
+and gets `{"results": [...]}`, what each image alone would have got, in order. Each image is a
+request of its own to the model, one more decoding or queued at a time than the net has lanes,
+so the lanes take several at once. An image that finds the queue full waits for room (up to
+30 s) instead of failing the request and throwing away the others' results. One failing image
+fails the request, naming it (`images[3]: …`). `ms` is the time a frame spent in `infer`, the
+device queue included.
 
 **Control.** `GET /halo/status` is a snapshot: device (arch, firmware, temperature, host RAM,
 Hailo memory as read and as estimated, error), models with state and timings, queues, active and
@@ -333,6 +354,24 @@ MobileFaceNet ~2990, ResNet-v1-18 ~1700, SCRFD-10G ~253, YOLOv8n ~228, YOLOv8s-p
 YOLOv11s ~141. Several nets share the chip round-robin: two nets together run at ~70 % of their
 solo speed each, with a higher total. Through halod, one pose request (an 810×1080 photo) spends
 34–37 ms on the device with YOLOv8s-pose and 38–41 ms with YOLOv8m-pose.
+
+**One frame at a time leaves the chip idle.** Until 2026-10-24 halod ran a vision net's requests
+one at a time on one thread, through the blocking `ConfiguredInferModel::run`. Through halod
+with YOLOv11s and a 640×360 JPEG, client on the LAN: 27 ms per request with one client, 21.9 ms
+of it in `run`, 35.6 frames/s; 43.9 and 44.3 frames/s with 6 and 12 clients, which is 1/22 ms.
+Meanwhile `hailortcli monitor` showed the NNC ~17 % busy, and halod used ~7 ms of host CPU per
+frame (base64, JPEG decoding, letterbox, HTTP), well under one core. `run2`, which keeps the
+net's queue full, does ~141 frames/s with the same HEF. In HailoRT 5.4.0 `run` holds the
+configured model's lock only to wait for queue room and submit (`ConfiguredInferModelBase::run`;
+the hRPC client's `run_async` locks again around the request) and waits for its frame
+unlocked, so several threads, each with its own bindings, keep several frames in flight: the
+lanes of §3.
+
+The YOLO HEFs are multi-context (`hailortcli parse-hef`: YOLOv11s and YOLOv8m-pose 4 contexts,
+YOLOv8n 3; SCRFD-10G is single-context). With the default batch size HailoRT runs a
+multi-context net at batch 1, every frame through every context. With `set_batch_size(n)` the
+scheduler batches the frames waiting, up to n, per context (dynamic batches: fewer when fewer
+wait); that is the `batch_size` key.
 
 **Memory.** Weights live in the 10H's own 8 GB, so the host side stays small: halod idles at ~20
 MB and at ~45–65 MB with models loaded. Loading peaks higher. LLM/VLM HEFs are streamed to the

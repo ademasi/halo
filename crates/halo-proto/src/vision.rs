@@ -35,16 +35,29 @@ impl VisionTask {
 }
 
 /// JSON body of every vision endpoint (multipart `image` is also accepted).
+/// Exactly one of `image` and `images` is given: one image gets the task's
+/// response, a list gets [`VisionResults`], one response per image in order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VisionRequest {
     #[serde(default)]
     pub model: Option<String>,
     /// Base64, or a `data:image/…;base64,` URI.
-    pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Several images, encoded like `image`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     #[serde(default)]
     pub threshold: Option<f32>,
     #[serde(default)]
     pub top_k: Option<u32>,
+}
+
+/// Answer to a request with `images`: `results[i]` is what a request with
+/// `image: images[i]` would have got (e.g. a [`DetectResponse`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionResults<T> {
+    pub results: Vec<T>,
 }
 
 /// Boxes are `[x1, y1, x2, y2]` in original image pixels.
@@ -222,8 +235,24 @@ mod tests {
             }],
         });
         let r: VisionRequest = serde_json::from_str(r#"{"image":"AAAA"}"#).unwrap();
-        assert!(r.model.is_none() && r.threshold.is_none());
-        round_trip(&r);
+        assert!(r.model.is_none() && r.threshold.is_none() && r.images.is_empty());
+        assert_eq!(r.image.as_deref(), Some("AAAA"));
+        // A single image is sent as before, without an `images` key.
+        assert_eq!(
+            serde_json::to_value(round_trip(&r)).unwrap(),
+            serde_json::json!({
+                "model": null, "image": "AAAA", "threshold": null, "top_k": null
+            })
+        );
+        let r: VisionRequest = serde_json::from_str(r#"{"images":["AAAA","BBBB"]}"#).unwrap();
+        assert_eq!((r.image, r.images.len()), (None, 2));
+        round_trip(&VisionResults {
+            results: vec![EmbedResponse {
+                model: "arcface_mobilefacenet".into(),
+                ms: 0.5,
+                embedding: vec![1.0],
+            }],
+        });
         assert_eq!(serde_json::to_value(VisionTask::Faces).unwrap(), "faces");
     }
 
