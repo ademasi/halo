@@ -403,7 +403,7 @@ mod tests {
         failed.state = RequestState::Failed;
         failed.error = Some("prompt is 2300 tokens, the context is 2048".into());
         app.apply(Msg::Event(Event::Request(failed)), now);
-        app.apply(Msg::Connected, now);
+        app.apply(Msg::Connected { host: app.host.clone() }, now);
         for (i, msg) in [
             "loaded whisper-small in 3.2 s",
             "chip at 81 °C",
@@ -603,6 +603,19 @@ mod tests {
             rows.iter()
                 .any(|r| r.starts_with("● reconnecting in 4s · halod unreachable")),
             "{rows:#?}"
+        );
+        // Back on another server (the client switched): the header names it.
+        app.apply(
+            Msg::Connected {
+                host: "vpn-host:8840".into(),
+            },
+            now,
+        );
+        let rows = draw(&app, 120, 40, now);
+        assert!(
+            rows[0].starts_with("● halo vpn-host:8840 · vpn-host RAM"),
+            "{}",
+            rows[0]
         );
     }
 }

@@ -95,6 +95,30 @@ impl Server {
         (out.status.success(), text(out.stdout), text(out.stderr))
     }
 
+    /// Run `halo <args>` with only the config file: no HALO_SERVER/HALO_TOKEN
+    /// unless given in `env`.
+    async fn halo_with_file(&self, config: &str, args: &[&str], env: &[(&str, &str)]) -> (bool, String, String) {
+        let cfg = self.dir.path().join("config/halo/config.json");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, config).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_halo"))
+            .args(args)
+            .env_remove("HALO_SERVER")
+            .env_remove("HALO_TOKEN")
+            .envs(env.iter().copied())
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_STATE_HOME", self.dir.path().join("state"))
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (out.status.success(), text(out.stdout), text(out.stderr))
+    }
+
     /// False (and a note) when this branch's halod answers 501 on `path`.
     async fn has_route(&self, path: &str) -> bool {
         let resp = reqwest::Client::new()
@@ -307,4 +331,28 @@ async fn pose_prints_a_table_and_draws_the_people() {
     assert!(ok);
     let r: halo_proto::PoseResponse = serde_json::from_str(&out).unwrap();
     assert_eq!((r.width, r.height, r.poses.len()), (320, 240, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn several_servers_in_the_config_file() {
+    let s = Server::start().await;
+    let down = "http://127.0.0.1:9";
+    let config = format!(r#"{{"server": ["{down}", "{}"], "token": "{TOKEN}"}}"#, s.base);
+    let (ok, out, err) = s.halo_with_file(&config, &["models"], &[]).await;
+    assert!(ok, "{err}");
+    assert!(err.starts_with(&format!("● halo → {}\n", s.base)), "{err}");
+    assert!(out.contains("yolov8n"), "{out}");
+
+    // One string, as before.
+    let config = format!(r#"{{"server": "{}", "token": "{TOKEN}"}}"#, s.base);
+    let (ok, _, err) = s.halo_with_file(&config, &["models"], &[]).await;
+    assert!(ok, "{err}");
+
+    // HALO_SERVER replaces the list: no probing, no fallback.
+    let config = format!(r#"{{"server": ["{}"], "token": "{TOKEN}"}}"#, s.base);
+    let (ok, _, err) = s
+        .halo_with_file(&config, &["models", "--ids"], &[("HALO_SERVER", down)])
+        .await;
+    assert!(!ok);
+    assert!(err.ends_with(&format!("✗ halod unreachable at {down}\n")), "{err}");
 }
