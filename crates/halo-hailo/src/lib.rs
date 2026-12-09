@@ -9,6 +9,8 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
+mod chunked;
+pub mod cohere;
 pub mod fake;
 #[cfg(feature = "hailo")]
 mod hailo;

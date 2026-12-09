@@ -1,30 +1,34 @@
-//! How long audio is fed to Hailo's Whisper.
+//! How long audio is cut for the ASR backends, which all decode fixed windows.
 //!
-//! The GenAI runtime decodes 10 s windows with a small token budget (at most
-//! 32 tokens per window: the tail of a fast-spoken window is silently
-//! dropped) and detects the language once per generate call. So the audio is
-//! cut into short chunks at pauses, each one its own generate call; silent
-//! chunks are skipped, and a chunk whose text loops ("par par par …") is
-//! re-run with a repetition penalty. Measured on a CM5 + Hailo-10H (2026-10)
-//! with a standalone Speech2Text tool: 6 s chunks gave ~9 % more words than
-//! 30 s chunks for ~3 % more time.
+//! The audio is cut into chunks at pauses, each one its own model call;
+//! silent chunks are skipped, and a chunk whose text loops ("par par par …")
+//! is re-run with a repetition penalty.
+//!
+//! Whisper (Hailo's GenAI runtime) decodes 10 s windows with a small token
+//! budget (at most 32 tokens per window: the tail of a fast-spoken window is
+//! silently dropped) and detects the language once per generate call, so it
+//! gets short chunks ([`WHISPER_CHUNK`]). Measured on a CM5 + Hailo-10H
+//! (2026-10) with a standalone Speech2Text tool: 6 s chunks gave ~9 % more
+//! words than 30 s chunks for ~3 % more time. Cohere Transcribe takes up to
+//! its longest encoder window (35 s).
 
 use std::ops::ControlFlow;
 
 use crate::{AsrEvent, Error, Result, Segment};
 
-pub(super) const SAMPLE_RATE: usize = 16_000;
-const CHUNK_MAX: usize = 6 * SAMPLE_RATE;
+pub(crate) const SAMPLE_RATE: usize = 16_000;
+#[cfg_attr(not(feature = "hailo"), allow(dead_code))]
+pub(crate) const WHISPER_CHUNK: usize = 6 * SAMPLE_RATE;
 /// Energy frames of 20 ms; a cut lands in the quietest 10-frame window.
 const FRAME: usize = 320;
 const QUIET_FRAMES: usize = 10;
 /// A chunk whose 95th-percentile frame level is below this is skipped.
 const SILENCE_DB: f32 = -50.0;
 const MIN_CHUNK: usize = SAMPLE_RATE / 5;
-pub(super) const RETRY_PENALTY: f32 = 1.2;
+pub(crate) const RETRY_PENALTY: f32 = 1.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Chunk {
+pub(crate) struct Chunk {
     pub start: usize,
     pub end: usize,
     pub silent: bool,
@@ -32,7 +36,7 @@ pub(super) struct Chunk {
 
 /// Splits `audio` into chunks of at most `max_len` samples, each cut at the
 /// quietest 200 ms in the second half of its window.
-pub(super) fn plan_chunks(audio: &[f32], max_len: usize) -> Vec<Chunk> {
+pub(crate) fn plan_chunks(audio: &[f32], max_len: usize) -> Vec<Chunk> {
     let db: Vec<f32> = audio
         .as_chunks::<FRAME>()
         .0
@@ -77,7 +81,7 @@ fn is_silent(levels: &[f32]) -> bool {
 /// Whisper's failure mode without temperature fallback: the same 1–3 word
 /// n-gram until the window's budget runs out, or the same few characters
 /// inside one "word" ("m-m-m-m-m", "? ? ? ?"). Four back-to-back repeats.
-pub(super) fn is_degenerate(text: &str) -> bool {
+pub(crate) fn is_degenerate(text: &str) -> bool {
     repeats_chars(text.as_bytes()) || repeats_words(text)
 }
 
@@ -114,19 +118,20 @@ fn repeats_words(text: &str) -> bool {
     })
 }
 
-/// Runs `generate` (one Hailo generate call on a chunk, with an optional
-/// repetition penalty override; segment times relative to the chunk) over
-/// every non-silent chunk, reporting segments with absolute times and
-/// progress to `sink`. `Break` stops at the next chunk boundary.
-pub(super) fn transcribe(
+/// Runs `generate` (one model call on a chunk of at most `max_len` samples,
+/// with an optional repetition penalty override; segment times relative to
+/// the chunk) over every non-silent chunk, reporting segments with absolute
+/// times and progress to `sink`. `Break` stops at the next chunk boundary.
+pub(crate) fn transcribe(
     pcm: &[f32],
+    max_len: usize,
     default_penalty: f32,
     sink: &mut dyn FnMut(AsrEvent) -> ControlFlow<()>,
     mut generate: impl FnMut(&[f32], Option<f32>) -> Result<Vec<Segment>>,
 ) -> Result<Vec<Segment>> {
     let secs = |samples: usize| samples as f32 / SAMPLE_RATE as f32;
     let mut out = Vec::new();
-    for chunk in plan_chunks(pcm, CHUNK_MAX) {
+    for chunk in plan_chunks(pcm, max_len) {
         if !chunk.silent {
             let audio = &pcm[chunk.start..chunk.end];
             let mut segments = generate(audio, None)?;
@@ -173,7 +178,7 @@ mod tests {
     fn short_audio_is_one_chunk() {
         let a = tone(3.0, 0.3);
         assert_eq!(
-            plan_chunks(&a, CHUNK_MAX),
+            plan_chunks(&a, WHISPER_CHUNK),
             vec![Chunk {
                 start: 0,
                 end: a.len(),
@@ -188,7 +193,7 @@ mod tests {
         let mut a = tone(4.0, 0.3);
         a.extend(vec![0.0; SAMPLE_RATE / 2]);
         a.extend(tone(4.0, 0.3));
-        let chunks = plan_chunks(&a, CHUNK_MAX);
+        let chunks = plan_chunks(&a, WHISPER_CHUNK);
         assert_eq!(chunks.len(), 2);
         let cut = chunks[0].end as f32 / SAMPLE_RATE as f32;
         assert!((4.0..4.5).contains(&cut), "cut at {cut}");
@@ -199,21 +204,25 @@ mod tests {
     #[test]
     fn chunks_cover_long_audio_within_the_limit() {
         let a = tone(61.3, 0.3);
-        let chunks = plan_chunks(&a, CHUNK_MAX);
+        let chunks = plan_chunks(&a, WHISPER_CHUNK);
         assert_eq!(chunks[0].start, 0);
         assert_eq!(chunks.last().unwrap().end, a.len());
         for w in chunks.windows(2) {
             assert_eq!(w[0].end, w[1].start);
         }
-        assert!(chunks.iter().all(|c| c.end - c.start <= CHUNK_MAX && c.end > c.start));
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.end - c.start <= WHISPER_CHUNK && c.end > c.start)
+        );
     }
 
     #[test]
     fn silence_is_flagged() {
         let mut a = vec![0.0; 3 * SAMPLE_RATE];
         a.extend(tone(1.0, 1e-5));
-        assert!(plan_chunks(&a, CHUNK_MAX)[0].silent);
-        assert!(!plan_chunks(&tone(1.0, 0.1), CHUNK_MAX)[0].silent);
+        assert!(plan_chunks(&a, WHISPER_CHUNK)[0].silent);
+        assert!(!plan_chunks(&tone(1.0, 0.1), WHISPER_CHUNK)[0].silent);
     }
 
     #[test]
@@ -254,6 +263,7 @@ mod tests {
         let mut events = Vec::new();
         let segs = transcribe(
             &a,
+            WHISPER_CHUNK,
             1.0,
             &mut |ev| {
                 events.push(match ev {
@@ -285,9 +295,13 @@ mod tests {
     #[test]
     fn transcribe_skips_silence_and_aborts() {
         let silent = vec![0.0; 3 * SAMPLE_RATE];
-        let segs = transcribe(&silent, 1.0, &mut |_| ControlFlow::Continue(()), |_, _| {
-            panic!("silence must not reach the model")
-        })
+        let segs = transcribe(
+            &silent,
+            WHISPER_CHUNK,
+            1.0,
+            &mut |_| ControlFlow::Continue(()),
+            |_, _| panic!("silence must not reach the model"),
+        )
         .unwrap();
         assert!(segs.is_empty());
 
@@ -295,6 +309,7 @@ mod tests {
         let mut calls = 0;
         let r = transcribe(
             &speech,
+            WHISPER_CHUNK,
             1.0,
             &mut |ev| match ev {
                 AsrEvent::Progress(_) => ControlFlow::Break(()),

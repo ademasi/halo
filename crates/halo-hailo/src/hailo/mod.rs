@@ -6,12 +6,13 @@
 //! to `net::open`, each taking the [`DevicePtr`]. C++ model objects copy the
 //! `shared_ptr<VDevice>` out of `HaloDevice`, so they may outlive it.
 
+mod cohere;
 mod genai;
 mod llm;
 mod net;
 mod prompt;
 mod template;
-mod whisper;
+mod tensor;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::path::Path;
@@ -121,7 +122,7 @@ impl ErrBuf {
 
 /// A NUL-terminated string out of a fixed C buffer (c_char is i8 on x86,
 /// u8 on aarch64, hence the byte view).
-fn c_buf_string(buf: &[c_char]) -> String {
+pub(crate) fn c_buf_string(buf: &[c_char]) -> String {
     // SAFETY: same length, c_char and u8 have the same size and alignment.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), buf.len()) };
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
@@ -155,7 +156,12 @@ impl Device for HailoDevice {
         err.check(status).ok().map(|_| celsius)
     }
 
+    /// A HEF is Hailo's GenAI Whisper; a `cohere.json` manifest is Cohere
+    /// Transcribe as classic nets.
     fn open_asr(&self, hef: &Path) -> Result<Box<dyn Asr>> {
+        if cohere::is_manifest(hef) {
+            return cohere::open_asr(&self.dev, hef);
+        }
         genai::open_asr(&self.dev, hef)
     }
 
@@ -178,6 +184,12 @@ impl Device for HailoDevice {
     /// Whisper-Small (387 MB HEF) peaked at 425 MB, so they keep HEF + 100.
     fn host_mb_estimate(&self, hef: &Path) -> u64 {
         const STREAMED_HEF_MB: u64 = 400;
+        if let Some(mb) = cohere::is_manifest(hef)
+            .then(|| cohere::host_mb_estimate(hef))
+            .flatten()
+        {
+            return mb;
+        }
         let mb = std::fs::metadata(hef).map_or(0, |m| m.len()) / (1024 * 1024);
         if mb > 1024 { STREAMED_HEF_MB } else { mb + 100 }
     }

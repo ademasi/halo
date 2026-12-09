@@ -6,7 +6,8 @@ use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use super::{DevicePtr, ErrBuf, HaloDevice, whisper};
+use super::{DevicePtr, ErrBuf, HaloDevice};
+use crate::chunked;
 use crate::{Asr, AsrEvent, AsrOptions, Error, Result, Segment};
 
 #[repr(C)]
@@ -139,8 +140,12 @@ impl Asr for HailoAsr {
         let language = whisper_language(o.language.as_deref())?;
         // SAFETY: valid model.
         let default_penalty = unsafe { halo_asr_default_penalty(self.0) };
-        whisper::transcribe(pcm16k, default_penalty, sink, |audio, penalty| {
-            self.generate(audio, &language, o.translate, penalty)
-        })
+        chunked::transcribe(
+            pcm16k,
+            chunked::WHISPER_CHUNK,
+            default_penalty,
+            sink,
+            |audio, penalty| self.generate(audio, &language, o.translate, penalty),
+        )
     }
 }

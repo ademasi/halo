@@ -1027,6 +1027,7 @@ dependencies = [
  "halo-proto",
  "minijinja",
  "minijinja-contrib",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]
