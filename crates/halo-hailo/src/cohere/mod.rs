@@ -311,7 +311,10 @@ impl<N: Nets> CohereAsr<N> {
         let frames = front.feats.len / N_MELS;
         let check = |ok: bool, what: &str| if ok { Ok(()) } else { Err(bad(what)) };
         check(frames * N_MELS == front.feats.len, "feats_t is not [frames, 128]")?;
-        check(front.m1.len == half(frames) && front.m2.len == half(half(frames)), "m1 / m2 lengths")?;
+        check(
+            front.m1.len == half(frames) && front.m2.len == half(half(frames)),
+            "m1 / m2 lengths",
+        )?;
         let s = enc_len(frames);
         let c = front.out.len / s.max(1);
         check(s * c == front.out.len && s > 0, "sub is not [S, C]")?;
@@ -325,11 +328,17 @@ impl<N: Nets> CohereAsr<N> {
                 y: b.output(if k + 1 == nb { "enc_in" } else { "y" })?,
             };
             check(blk.x.len == s * c && blk.y.len == s * c, "block x / y lengths")?;
-            check(blk.frame_mask.len == s && blk.key_mask.len.is_multiple_of(s * s), "block mask lengths")?;
+            check(
+                blk.frame_mask.len == s && blk.key_mask.len.is_multiple_of(s * s),
+                "block mask lengths",
+            )?;
             blocks.push(blk);
         }
         let enc_heads = blocks[0].key_mask.len / (s * s);
-        check(blocks.iter().all(|b| b.key_mask.len == enc_heads * s * s), "key_mask lengths differ")?;
+        check(
+            blocks.iter().all(|b| b.key_mask.len == enc_heads * s * s),
+            "key_mask lengths differ",
+        )?;
         let ms = m.blocks[nb - 1].output("ms")?;
         let mel = Mel::new(&read_f32(&m, &m.mel_filters, None)?)?;
         let tok = read(&m, &m.tokenizer)?;
@@ -339,7 +348,10 @@ impl<N: Nets> CohereAsr<N> {
         let heads = m.tail.khead.len();
         check(heads > 0 && ms.len == s * heads, "ms is not [S, khead]")?;
         let ck = read_f32(&m, &m.ck, None)?;
-        check(!ck.is_empty() && ck.len() % (heads * c) == 0, "ck is not [heads * key_dim, C]")?;
+        check(
+            !ck.is_empty() && ck.len() % (heads * c) == 0,
+            "ck is not [heads * key_dim, C]",
+        )?;
         let dec = Decoder::new(&m, s, c, heads, vocab.len())?;
         for (lang, p) in &m.prompts {
             check(
@@ -430,10 +442,20 @@ impl<N: Nets> CohereAsr<N> {
         n.get(nb, self.ms.i, &mut ms)?;
         t.encoder = ms_since(t1);
         let t2 = Instant::now();
-        let inv_r = tail::inv_r(&ms, v3, &self.m.tail.khead, &x, &self.enc_scale, &self.ck, self.m.tail.fix);
+        let inv_r = tail::inv_r(
+            &ms,
+            v3,
+            &self.m.tail.khead,
+            &x,
+            &self.enc_scale,
+            &self.ck,
+            self.m.tail.fix,
+        );
         t.prep = ms_since(t2);
         let t3 = Instant::now();
-        let (ids, steps) = self.dec.window(n, 1 + nb, &x, &inv_r, v3, prompt, self.m.eos, penalty)?;
+        let (ids, steps) = self
+            .dec
+            .window(n, 1 + nb, &x, &inv_r, v3, prompt, self.m.eos, penalty)?;
         t.decoder = ms_since(t3);
         Ok((ids, steps, t))
     }
@@ -464,25 +486,33 @@ impl<N: Nets> Asr for CohereAsr<N> {
     ) -> Result<Vec<Segment>> {
         let prompt = self.prompt(o)?;
         let longest = self.window_len();
-        chunked::transcribe(pcm16k, longest, SILENCE_DB, 1.0, sink, |audio, penalty| {
-            let (ids, steps, t) = self.window(audio, &prompt, penalty.unwrap_or(1.0))?;
-            let text = self.vocab.decode(&ids);
-            if self.debug {
-                eprintln!(
-                    "cohere: {:.2} s, {steps} steps, mel {:.1} encoder {:.1} prep {:.1} decoder {:.1} ms, ids {ids:?}",
-                    audio.len() as f32 / SAMPLE_RATE as f32,
-                    t.mel,
-                    t.encoder,
-                    t.prep,
-                    t.decoder
-                );
-            }
-            Ok(vec![Segment {
-                start: 0.0,
-                end: audio.len() as f32 / SAMPLE_RATE as f32,
-                text,
-            }])
-        })
+        chunked::transcribe(
+            pcm16k,
+            longest,
+            SILENCE_DB,
+            chunked::CutAt::LatestPause,
+            1.0,
+            sink,
+            |audio, penalty| {
+                let (ids, steps, t) = self.window(audio, &prompt, penalty.unwrap_or(1.0))?;
+                let text = self.vocab.decode(&ids);
+                if self.debug {
+                    eprintln!(
+                        "cohere: {:.2} s, {steps} steps, mel {:.1} encoder {:.1} prep {:.1} decoder {:.1} ms, ids {ids:?}",
+                        audio.len() as f32 / SAMPLE_RATE as f32,
+                        t.mel,
+                        t.encoder,
+                        t.prep,
+                        t.decoder
+                    );
+                }
+                Ok(vec![Segment {
+                    start: 0.0,
+                    end: audio.len() as f32 / SAMPLE_RATE as f32,
+                    text,
+                }])
+            },
+        )
     }
 }
 

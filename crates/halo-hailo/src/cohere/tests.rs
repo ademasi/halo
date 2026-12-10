@@ -69,10 +69,13 @@ fn tiny_model() -> PathBuf {
     write_f32(dir.join("embed.f32"), (0..V * E).map(|i| (i / E) as f32 + 1.0));
     write_f32(dir.join("embed_rms.f32"), (0..V).map(|i| i as f32 + 1.0));
     // cos row p = (p, p), sin row p = (-p, -p); 64 positions
-    write_f32(dir.join("rope.f32"), (0..2 * 64 * D).map(|i| {
-        let p = (i % (64 * D) / D) as f32;
-        if i < 64 * D { p } else { -p }
-    }));
+    write_f32(
+        dir.join("rope.f32"),
+        (0..2 * 64 * D).map(|i| {
+            let p = (i % (64 * D) / D) as f32;
+            if i < 64 * D { p } else { -p }
+        }),
+    );
     write_f32(dir.join("mel.f32"), [0.01; 257 * 128]);
     let tok = serde_json::json!({
         "added_tokens": [{"id": 0, "content": "<unk>", "special": true}, {"id": 3, "content": "<eos>", "special": true},
@@ -151,12 +154,18 @@ impl Nets for FakeNets {
                 assert_eq!(i[5][..W], [-7.0; W], "prefix V");
                 for p in 1..L {
                     let want = if p < pos { p as f32 } else { 0.0 };
-                    assert!(i[4][p * W..(p + 1) * W].iter().all(|&v| v == want), "cache row {p} at pos {pos}");
+                    assert!(
+                        i[4][p * W..(p + 1) * W].iter().all(|&v| v == want),
+                        "cache row {p} at pos {pos}"
+                    );
                 }
                 let v3 = self.windows.last().unwrap().1;
                 assert_eq!(ones(&i[9]), HEADS * v3, "enc_keep");
                 assert!(i[7].iter().all(|&v| v == 0.5), "enc = enc_in");
-                assert!((i[8][0] - 0.5).abs() < 1e-6 && (i[8][s] - 1.0).abs() < 1e-6, "inv_r per head");
+                assert!(
+                    (i[8][0] - 0.5).abs() < 1e-6 && (i[8][s] - 1.0).abs() < 1e-6,
+                    "inv_r per head"
+                );
                 assert!(i[8][v3..s].iter().all(|&v| v == 0.0), "inv_r padding");
                 // prompt [5, x]: the step at pos 1 gives the first new token
                 let say = [1, 2, 4, EOS];
@@ -221,7 +230,9 @@ fn pipeline_masks_prompts_and_segments() {
     let quiet: Vec<f32> = speech(0.8).iter().map(|v| v * 0.0067).collect();
     let segs = asr.transcribe(&quiet, &fr, &mut |_| ControlFlow::Continue(())).unwrap();
     assert_eq!(segs.len(), 1);
-    let segs = asr.transcribe(&[0.0; 12_800], &fr, &mut |_| ControlFlow::Continue(())).unwrap();
+    let segs = asr
+        .transcribe(&[0.0; 12_800], &fr, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
     assert!(segs.is_empty());
 
     for bad in [
@@ -260,7 +271,8 @@ fn golden_vectors() {
         eprintln!("COHERE_GOLDEN not set: skipped");
         return;
     };
-    let g: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("golden.json")).unwrap()).unwrap();
+    let g: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("golden.json")).unwrap()).unwrap();
     let mel = Mel::new(&f32_file(&dir, &g["mel_filters"])).unwrap();
     for c in g["mel"].as_array().unwrap() {
         let wav = f32_file(&dir, &c["wav"]);
@@ -271,18 +283,47 @@ fn golden_vectors() {
         assert_eq!(valid as u64, c["valid"].as_u64().unwrap());
         let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
         let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        eprintln!("mel {}: {differ} of {} values differ, max |diff| {worst:e}", c["id"], got.len());
+        eprintln!(
+            "mel {}: {differ} of {} values differ, max |diff| {worst:e}",
+            c["id"],
+            got.len()
+        );
         assert!(worst < 1e-5, "{}", c["id"]);
     }
-    let khead: Vec<f32> = g["khead"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+    let khead: Vec<f32> = g["khead"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect();
     let (enc_scale, ck) = (f32_file(&dir, &g["enc_scale"]), f32_file(&dir, &g["ck"]));
     for c in g["inv_r"].as_array().unwrap() {
-        let (ms, enc_in, want) = (f32_file(&dir, &c["ms"]), f32_file(&dir, &c["enc_in"]), f32_file(&dir, &c["out"]));
+        let (ms, enc_in, want) = (
+            f32_file(&dir, &c["ms"]),
+            f32_file(&dir, &c["enc_in"]),
+            f32_file(&dir, &c["out"]),
+        );
         let valid = c["valid"].as_u64().unwrap() as usize;
-        let got = tail::inv_r(&ms, valid, &khead, &enc_in, &enc_scale, &ck, c["fix"].as_f64().unwrap() as f32);
+        let got = tail::inv_r(
+            &ms,
+            valid,
+            &khead,
+            &enc_in,
+            &enc_scale,
+            &ck,
+            c["fix"].as_f64().unwrap() as f32,
+        );
         let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-        let worst = got.iter().zip(&want).map(|(a, b)| ((a - b) / b.abs().max(1e-6)).abs()).fold(0.0, f32::max);
-        eprintln!("inv_r {}: {differ} of {} values differ, max rel diff {worst:e}", c["id"], got.len());
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| ((a - b) / b.abs().max(1e-6)).abs())
+            .fold(0.0, f32::max);
+        eprintln!(
+            "inv_r {}: {differ} of {} values differ, max rel diff {worst:e}",
+            c["id"],
+            got.len()
+        );
         assert!(worst < 1e-5, "{}", c["id"]);
     }
 }

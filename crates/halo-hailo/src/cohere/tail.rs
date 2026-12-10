@@ -89,7 +89,15 @@ fn mean(a: &[f32]) -> f32 {
 /// decoder takes) from `ms` [S, heads], with the first `valid` frames used.
 /// `enc_in` [S, C] is the decoder's encoder input (= normalised states /
 /// `enc_scale`), `ck` [heads * key_dim, C] the cross-key weights.
-pub fn inv_r(ms: &[f32], valid: usize, khead: &[f32], enc_in: &[f32], enc_scale: &[f32], ck: &[f32], fix: f32) -> Vec<f32> {
+pub fn inv_r(
+    ms: &[f32],
+    valid: usize,
+    khead: &[f32],
+    enc_in: &[f32],
+    enc_scale: &[f32],
+    ck: &[f32],
+    fix: f32,
+) -> Vec<f32> {
     let j = khead.len();
     let s = ms.len() / j;
     let c = enc_scale.len();
@@ -159,7 +167,9 @@ mod tests {
             (300, 0x42e52494, 0x3ec38907),
             (13, 0xc3572492, 0xc1846546),
         ] {
-            let v: Vec<f32> = (0..n).map(|k: usize| ((k * k * 31 + 7) % 1013) as f32 / 7.0 - 72.0).collect();
+            let v: Vec<f32> = (0..n)
+                .map(|k: usize| ((k * k * 31 + 7) % 1013) as f32 / 7.0 - 72.0)
+                .collect();
             assert_eq!(pairwise_sum(&v).to_bits(), sum, "sum of {n}");
             assert_eq!(super::mean(&v).to_bits(), mean, "mean of {n}");
         }

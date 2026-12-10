@@ -107,7 +107,10 @@ impl Decoder {
         let check = |ok: bool, what: &str| if ok { Ok(()) } else { Err(bad(what)) };
         let layers = p.past_k.len();
         check(layers > 0 && p.past_v.len() == layers, "decoder caches")?;
-        check(p.new_k.len.is_multiple_of(layers) && p.new_v.len == p.new_k.len, "new_k / new_v")?;
+        check(
+            p.new_k.len.is_multiple_of(layers) && p.new_v.len == p.new_k.len,
+            "new_k / new_v",
+        )?;
         let width = p.new_k.len / layers;
         let slots = p.past_k[0].len / width;
         check(
@@ -115,12 +118,21 @@ impl Decoder {
             "cache lengths",
         )?;
         check(p.enc.len == s * c && p.inv_r.len == s * heads, "enc / inv_r lengths")?;
-        check(p.enc_keep.len.is_multiple_of(s) && p.bias.len.is_multiple_of(slots + 1), "enc_keep / bias lengths")?;
+        check(
+            p.enc_keep.len.is_multiple_of(s) && p.bias.len.is_multiple_of(slots + 1),
+            "enc_keep / bias lengths",
+        )?;
         let dec_heads = p.enc_keep.len / s;
-        check(p.bias.len == dec_heads * (slots + 1) && heads.is_multiple_of(dec_heads), "decoder heads")?;
+        check(
+            p.bias.len == dec_heads * (slots + 1) && heads.is_multiple_of(dec_heads),
+            "decoder heads",
+        )?;
         check(p.logits.len == vocab, "logits are not the vocabulary")?;
         let hidden = p.tok.len;
-        check(p.tok_n.len == hidden && p.cos.len.is_multiple_of(dec_heads) && p.sin.len == p.cos.len, "tok / cos")?;
+        check(
+            p.tok_n.len == hidden && p.cos.len.is_multiple_of(dec_heads) && p.sin.len == p.cos.len,
+            "tok / cos",
+        )?;
         let head_dim = p.cos.len / dec_heads;
         let embed = match m.embed_dtype.as_str() {
             "f32" => read_f32(m, &m.embed, None)?,
@@ -132,7 +144,11 @@ impl Decoder {
                     .iter()
                     .map(|b| {
                         let h = u16::from_le_bytes(*b);
-                        if bf { f32::from_bits(u32::from(h) << 16) } else { f16_to_f32(h) }
+                        if bf {
+                            f32::from_bits(u32::from(h) << 16)
+                        } else {
+                            f16_to_f32(h)
+                        }
                     })
                     .collect()
             }
@@ -142,7 +158,10 @@ impl Decoder {
         let embed_rms = read_f32(m, &m.embed_rms, Some(vocab))?;
         let rope = read_f32(m, &m.rope, None)?;
         let (cos, sin) = rope.split_at(rope.len() / 2);
-        check(cos.len() % head_dim == 0 && cos.len() / head_dim > slots, "RoPE table shorter than the cache")?;
+        check(
+            cos.len() % head_dim == 0 && cos.len() / head_dim > slots,
+            "RoPE table shorter than the cache",
+        )?;
         let prefix_len = m.prefix.ids.len();
         let n = prefix_len * layers * width;
         check(prefix_len < slots, "prefix longer than the cache")?;

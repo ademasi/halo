@@ -27,6 +27,22 @@ const QUIET_FRAMES: usize = 10;
 #[cfg_attr(not(feature = "hailo"), allow(dead_code))]
 pub(crate) const WHISPER_SILENCE_DB: f32 = -50.0;
 const MIN_CHUNK: usize = SAMPLE_RATE / 5;
+/// [`CutAt::LatestPause`] takes the latest 200 ms within this many dB of the
+/// quietest one: still a pause, but a fuller window.
+const PAUSE_SLACK_DB: f32 = 6.0;
+
+/// Where a chunk too long for one window is cut, between half the window and
+/// all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CutAt {
+    /// At the quietest 200 ms (Whisper: short chunks suit its token budget).
+    #[cfg_attr(not(feature = "hailo"), allow(dead_code))]
+    Quietest,
+    /// At the latest 200 ms nearly as quiet as the quietest one: fuller
+    /// windows, so fewer model calls for models that cost the same per
+    /// window whatever its length (Cohere's encoder always runs a full one).
+    LatestPause,
+}
 pub(crate) const RETRY_PENALTY: f32 = 1.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,10 +52,10 @@ pub(crate) struct Chunk {
     pub silent: bool,
 }
 
-/// Splits `audio` into chunks of at most `max_len` samples, each cut at the
-/// quietest 200 ms in the second half of its window; a chunk whose
+/// Splits `audio` into chunks of at most `max_len` samples, each cut at a
+/// pause in the second half of its window (see [`CutAt`]); a chunk whose
 /// 95th-percentile frame level is below `silence_db` is marked silent.
-pub(crate) fn plan_chunks(audio: &[f32], max_len: usize, silence_db: f32) -> Vec<Chunk> {
+pub(crate) fn plan_chunks(audio: &[f32], max_len: usize, silence_db: f32, cut: CutAt) -> Vec<Chunk> {
     let db: Vec<f32> = audio
         .as_chunks::<FRAME>()
         .0
@@ -50,27 +66,36 @@ pub(crate) fn plan_chunks(audio: &[f32], max_len: usize, silence_db: f32) -> Vec
     let mut start = 0;
     while start < audio.len() {
         let end = if audio.len() - start > max_len {
-            quietest_cut(&db, start, max_len)
+            cut_point(&db, start, max_len, cut)
         } else {
             audio.len()
         };
-        let silent =
-            end - start < MIN_CHUNK
-            || is_silent(&db[(start / FRAME).min(db.len())..(end / FRAME).min(db.len())], silence_db);
+        let silent = end - start < MIN_CHUNK
+            || is_silent(
+                &db[(start / FRAME).min(db.len())..(end / FRAME).min(db.len())],
+                silence_db,
+            );
         chunks.push(Chunk { start, end, silent });
         start = end;
     }
     chunks
 }
 
-fn quietest_cut(db: &[f32], start: usize, max_len: usize) -> usize {
+fn cut_point(db: &[f32], start: usize, max_len: usize, cut: CutAt) -> usize {
     let lo = (start + max_len / 2) / FRAME;
     let hi = ((start + max_len) / FRAME).min(db.len()).saturating_sub(QUIET_FRAMES);
-    let level = |f: usize| db[f..f + QUIET_FRAMES].iter().sum::<f32>();
-    match (lo..hi).min_by(|&a, &b| level(a).total_cmp(&level(b))) {
-        Some(f) => (f + QUIET_FRAMES / 2) * FRAME,
-        None => start + max_len,
-    }
+    let level = |f: usize| db[f..f + QUIET_FRAMES].iter().sum::<f32>() / QUIET_FRAMES as f32;
+    let Some(quietest) = (lo..hi).min_by(|&a, &b| level(a).total_cmp(&level(b))) else {
+        return start + max_len;
+    };
+    let f = match cut {
+        CutAt::Quietest => quietest,
+        CutAt::LatestPause => {
+            let floor = level(quietest) + PAUSE_SLACK_DB;
+            (quietest..hi).rev().find(|&f| level(f) <= floor).unwrap_or(quietest)
+        }
+    };
+    (f + QUIET_FRAMES / 2) * FRAME
 }
 
 fn is_silent(levels: &[f32], silence_db: f32) -> bool {
@@ -131,13 +156,14 @@ pub(crate) fn transcribe(
     pcm: &[f32],
     max_len: usize,
     silence_db: f32,
+    cut: CutAt,
     default_penalty: f32,
     sink: &mut dyn FnMut(AsrEvent) -> ControlFlow<()>,
     mut generate: impl FnMut(&[f32], Option<f32>) -> Result<Vec<Segment>>,
 ) -> Result<Vec<Segment>> {
     let secs = |samples: usize| samples as f32 / SAMPLE_RATE as f32;
     let mut out = Vec::new();
-    for chunk in plan_chunks(pcm, max_len, silence_db) {
+    for chunk in plan_chunks(pcm, max_len, silence_db, cut) {
         if !chunk.silent {
             let audio = &pcm[chunk.start..chunk.end];
             let mut segments = generate(audio, None)?;
@@ -184,7 +210,7 @@ mod tests {
     fn short_audio_is_one_chunk() {
         let a = tone(3.0, 0.3);
         assert_eq!(
-            plan_chunks(&a, WHISPER_CHUNK, WHISPER_SILENCE_DB),
+            plan_chunks(&a, WHISPER_CHUNK, WHISPER_SILENCE_DB, CutAt::Quietest),
             vec![Chunk {
                 start: 0,
                 end: a.len(),
@@ -199,7 +225,7 @@ mod tests {
         let mut a = tone(4.0, 0.3);
         a.extend(vec![0.0; SAMPLE_RATE / 2]);
         a.extend(tone(4.0, 0.3));
-        let chunks = plan_chunks(&a, WHISPER_CHUNK, WHISPER_SILENCE_DB);
+        let chunks = plan_chunks(&a, WHISPER_CHUNK, WHISPER_SILENCE_DB, CutAt::Quietest);
         assert_eq!(chunks.len(), 2);
         let cut = chunks[0].end as f32 / SAMPLE_RATE as f32;
         assert!((4.0..4.5).contains(&cut), "cut at {cut}");
@@ -207,10 +233,44 @@ mod tests {
         assert_eq!(chunks[1].end, a.len());
     }
 
+    /// 6.5 s speech, 0.5 s pause, 2 s speech, 0.4 s pause 3.5 dB noisier,
+    /// 4 s speech, in a 10 s window. Pauses carry background noise, as in
+    /// real recordings.
+    fn two_pauses() -> Vec<f32> {
+        let mut a = tone(6.5, 0.3);
+        a.extend(tone(0.5, 1e-4));
+        a.extend(tone(2.0, 0.3));
+        a.extend(tone(0.4, 1.5e-4));
+        a.extend(tone(4.0, 0.3));
+        a
+    }
+
+    #[test]
+    fn latest_pause_fills_the_window() {
+        let a = two_pauses();
+        let cut = |at| plan_chunks(&a, 10 * SAMPLE_RATE, WHISPER_SILENCE_DB, at)[0].end as f32 / SAMPLE_RATE as f32;
+        let quietest = cut(CutAt::Quietest);
+        let latest = cut(CutAt::LatestPause);
+        assert!((6.5..7.0).contains(&quietest), "quietest cut at {quietest}");
+        // The second pause is a little noisier than the first, but still a pause.
+        assert!(latest > 8.5 && latest < 9.4, "latest pause cut at {latest}");
+    }
+
+    #[test]
+    fn latest_pause_never_cuts_speech() {
+        // One pause at 6.5 s, then speech to the end of the window.
+        let mut a = tone(6.5, 0.3);
+        a.extend(vec![0.0; SAMPLE_RATE / 2]);
+        a.extend(tone(6.0, 0.3));
+        let end = plan_chunks(&a, 10 * SAMPLE_RATE, WHISPER_SILENCE_DB, CutAt::LatestPause)[0].end;
+        let cut = end as f32 / SAMPLE_RATE as f32;
+        assert!((6.5..7.0).contains(&cut), "cut at {cut}");
+    }
+
     #[test]
     fn chunks_cover_long_audio_within_the_limit() {
         let a = tone(61.3, 0.3);
-        let chunks = plan_chunks(&a, WHISPER_CHUNK, WHISPER_SILENCE_DB);
+        let chunks = plan_chunks(&a, WHISPER_CHUNK, WHISPER_SILENCE_DB, CutAt::Quietest);
         assert_eq!(chunks[0].start, 0);
         assert_eq!(chunks.last().unwrap().end, a.len());
         for w in chunks.windows(2) {
@@ -227,8 +287,8 @@ mod tests {
     fn silence_is_flagged() {
         let mut a = vec![0.0; 3 * SAMPLE_RATE];
         a.extend(tone(1.0, 1e-5));
-        assert!(plan_chunks(&a, WHISPER_CHUNK, WHISPER_SILENCE_DB)[0].silent);
-        assert!(!plan_chunks(&tone(1.0, 0.1), WHISPER_CHUNK, WHISPER_SILENCE_DB)[0].silent);
+        assert!(plan_chunks(&a, WHISPER_CHUNK, WHISPER_SILENCE_DB, CutAt::Quietest)[0].silent);
+        assert!(!plan_chunks(&tone(1.0, 0.1), WHISPER_CHUNK, WHISPER_SILENCE_DB, CutAt::Quietest)[0].silent);
     }
 
     #[test]
@@ -271,6 +331,7 @@ mod tests {
             &a,
             WHISPER_CHUNK,
             WHISPER_SILENCE_DB,
+            CutAt::Quietest,
             1.0,
             &mut |ev| {
                 events.push(match ev {
@@ -306,6 +367,7 @@ mod tests {
             &silent,
             WHISPER_CHUNK,
             WHISPER_SILENCE_DB,
+            CutAt::Quietest,
             1.0,
             &mut |_| ControlFlow::Continue(()),
             |_, _| panic!("silence must not reach the model"),
@@ -319,6 +381,7 @@ mod tests {
             &speech,
             WHISPER_CHUNK,
             WHISPER_SILENCE_DB,
+            CutAt::Quietest,
             1.0,
             &mut |ev| match ev {
                 AsrEvent::Progress(_) => ControlFlow::Break(()),

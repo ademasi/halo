@@ -144,6 +144,7 @@ impl Asr for HailoAsr {
             pcm16k,
             chunked::WHISPER_CHUNK,
             chunked::WHISPER_SILENCE_DB,
+            chunked::CutAt::Quietest,
             default_penalty,
             sink,
             |audio, penalty| self.generate(audio, &language, o.translate, penalty),

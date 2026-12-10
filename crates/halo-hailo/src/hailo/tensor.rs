@@ -56,7 +56,11 @@ unsafe extern "C" {
 enum Layout {
     Same,
     /// ONNX [1, c, h, w], stream (h, w, c).
-    Nchw { c: usize, h: usize, w: usize },
+    Nchw {
+        c: usize,
+        h: usize,
+        w: usize,
+    },
 }
 
 /// One stream's quantization and its bound buffer (`len` elements of
@@ -262,7 +266,12 @@ impl TensorNet {
                         }
                     };
                     if !(s.scale > 0.0) {
-                        return Err(Error::Hef(format!("{}: stream {} has scale {}", path.display(), s.name, s.scale)));
+                        return Err(Error::Hef(format!(
+                            "{}: stream {} has scale {}",
+                            path.display(),
+                            s.name,
+                            s.scale
+                        )));
                     }
                     Ok(Port {
                         name: t.name.clone(),
@@ -286,7 +295,10 @@ impl TensorNet {
     /// Quantizes `x` into input `i` (manifest order) from element `at` of
     /// its ONNX layout. A transposed input is written whole.
     pub(crate) fn set(&mut self, i: usize, at: usize, x: &[f32]) -> Result<()> {
-        let p = self.ins.get_mut(i).ok_or_else(|| Error::Runtime(format!("tensor net: no input {i}")))?;
+        let p = self
+            .ins
+            .get_mut(i)
+            .ok_or_else(|| Error::Runtime(format!("tensor net: no input {i}")))?;
         if at + x.len() > p.quant.len {
             return Err(Error::Runtime(format!(
                 "tensor net: {} takes {} values, got {} at {at}",
@@ -323,7 +335,10 @@ impl TensorNet {
 
     /// Dequantizes output `i` (manifest order) into `y`, ONNX layout.
     pub(crate) fn get(&self, i: usize, y: &mut [f32]) -> Result<()> {
-        let p = self.outs.get(i).ok_or_else(|| Error::Runtime(format!("tensor net: no output {i}")))?;
+        let p = self
+            .outs
+            .get(i)
+            .ok_or_else(|| Error::Runtime(format!("tensor net: no output {i}")))?;
         if y.len() != p.quant.len {
             return Err(Error::Runtime(format!(
                 "tensor net: {} has {} values, buffer {}",
