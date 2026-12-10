@@ -4,9 +4,9 @@
 //! padding), power spectrum, 128 slaney mel bands (the model's own filter
 //! bank), `ln(x + 2^-24)`, then per-band mean/std over the clip's frames.
 //!
-//! Dither changes the near-silent bins only; without it the 28 test clips
-//! decode to the same text as the reference (cohere-hailo
-//! `run_cohere.py`).
+//! Dither changes the near-silent bins only (the WER is the same without
+//! it). The arithmetic is numpy's (f64), so the features match the Python
+//! reference's numpy front end to the last float32 bit in practice.
 
 use crate::{Error, Result};
 
@@ -53,8 +53,8 @@ impl Mel {
     }
 
     /// Normalised features of `wav` (16 kHz mono) into `out`, laid out
-    /// [N_MELS][n_frames] (the encoder's [1, 1, 128, T] input), zero after
-    /// the clip. Returns the number of valid frames. `wav` must not yield
+    /// [n_frames][N_MELS] (the front end's feats_t [1, 1, T, 128] input),
+    /// zero after the clip. Returns the number of valid frames. `wav` must not yield
     /// more than `n_frames` frames.
     pub fn features(&self, wav: &[f32], n_frames: usize, out: &mut [f32]) -> usize {
         let frames = Self::frames(wav.len());
@@ -94,15 +94,15 @@ impl Mel {
                 *v = (*v + LOG_GUARD).ln();
             }
         }
-        // Per band: mean and (unbiased) std over the valid frames.
+        // Per band: mean and (unbiased) std over the valid frames, summed
+        // frame by frame as numpy does along axis 0.
         let denom = (frames.max(2) - 1) as f64;
         for m in 0..N_MELS {
             let mean = (0..frames).map(|t| mel[t * N_MELS + m]).sum::<f64>() / frames as f64;
             let var = (0..frames).map(|t| (mel[t * N_MELS + m] - mean).powi(2)).sum::<f64>() / denom;
-            let scale = 1.0 / (var.sqrt() + EPS);
-            let dst = &mut out[m * n_frames..m * n_frames + frames];
-            for (t, d) in dst.iter_mut().enumerate() {
-                *d = ((mel[t * N_MELS + m] - mean) * scale) as f32;
+            let std = var.sqrt() + EPS;
+            for t in 0..frames {
+                out[t * N_MELS + m] = ((mel[t * N_MELS + m] - mean) / std) as f32;
             }
         }
         frames
@@ -193,7 +193,7 @@ mod tests {
         let n = mel.features(&wav, n_frames, &mut out);
         assert_eq!(n, 100);
         for m in [0, 64, 127] {
-            let row = &out[m * n_frames..(m + 1) * n_frames];
+            let row: Vec<f32> = (0..n_frames).map(|t| out[t * N_MELS + m]).collect();
             let mean = row[..n].iter().sum::<f32>() / n as f32;
             let var = row[..n].iter().map(|v| (v - mean).powi(2)).sum::<f32>() / (n - 1) as f32;
             assert!(mean.abs() < 1e-4, "mean {mean}");
