@@ -40,7 +40,8 @@ struct Stream {
 
 struct HaloTensorNet {
     // Destroyed bottom-up: bindings before the buffers they map, the
-    // configured model before the model, the device last.
+    // configured model, the device last. `model` is released once the net is
+    // configured (see halo_tensor_net_open).
     std::shared_ptr<VDevice> vdevice;
     std::shared_ptr<InferModel> model;
     ConfiguredInferModel configured;
@@ -82,6 +83,12 @@ extern "C" int halo_tensor_net_open(HaloDevice *dev, const char *hef, HaloTensor
                 (is_in ? net->inputs : net->outputs).push_back(std::move(st));
             }
         }
+        // The host-side InferModel holds a full copy of the HEF (the hRPC
+        // client keeps it for metadata). Nothing here needs it once the net is
+        // configured, and the configured net on the device keeps its own
+        // reference to the device's HEF buffer, so release it: it is the size
+        // of the HEF (hundreds of MB for large nets) in host RAM otherwise.
+        net->model.reset();
         *out = net.release();
         return 0;
     });

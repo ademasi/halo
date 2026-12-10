@@ -58,8 +58,8 @@ struct OutputDesc {
     size_t frame_size;
 };
 
-// What every lane of a net shares. Destroyed bottom-up: the configured model
-// before the model, the device last.
+// What every lane of a net shares. Destroyed bottom-up: the configured model,
+// the device last. `model` is released once the net is configured.
 struct Shared {
     std::shared_ptr<VDevice> vdevice;
     std::shared_ptr<InferModel> model;
@@ -162,6 +162,9 @@ extern "C" int halo_net_open(HaloDevice *dev, const char *hef, uint16_t batch_si
             }
             net->outputs.push_back(std::move(desc));
         }
+        // Release the host-side InferModel and its full copy of the HEF; the
+        // configured net does not need it (see halo_tensor_net_open).
+        net->model.reset();
         *out = make_lane(std::move(net)).release();
         return 0;
     });
