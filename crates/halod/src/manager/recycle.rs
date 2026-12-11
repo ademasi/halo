@@ -8,12 +8,14 @@
 //! GenAI model (Whisper, LLM, VLM) also gives back almost none of its device
 //! memory (Qwen2.5-1.5B: 70 of 2500 MB); only the process exiting does. The
 //! first GenAI load of a fresh process always works, and classic nets
-//! (vision nets, manifest ASR models) load and unload normally.
+//! (vision nets, manifest ASR models) load and unload normally (HailoRT 5.5,
+//! 2026-12-11: but every model keeps its network groups until the process
+//! exits, see `budget`).
 //!
 //! So halod never closes a GenAI model while it runs. When the chip should
 //! be freed (an explicit unload, every GenAI model idle for
-//! `genai_idle_recycle_s`, a load that only fits without the GenAI models
-//! (see `budget`), a failed GenAI load or a model thread panic), the manager
+//! `genai_idle_recycle_s`, a load that only fits after a restart (see
+//! `budget`), a failed GenAI load or a model thread panic), the manager
 //! notes why; new requests then get 503 with Retry-After, and once nothing
 //! runs [`Manager::recycle_requested`] resolves. `main` closes every model
 //! and exits with [`EXIT_RECYCLE`]; systemd starts a fresh halod with

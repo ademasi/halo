@@ -134,6 +134,10 @@ impl Inner {
         self.fit_device(id).await?;
         self.make_room(id, host_mb).await?;
 
+        // From here it counts as on the device until the restart, even if
+        // the load fails: a failure can come after some of its nets were
+        // configured, and those stay.
+        self.with_slot(id, |s| s.configured = true);
         self.set_state(id, ModelState::Loading);
         let t0 = Instant::now();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -314,7 +318,7 @@ impl Inner {
 
     /// Unload `id` if it is still idle and nobody else is loading/unloading
     /// or queueing on it. True if it was unloaded.
-    pub(super) async fn unload_if_idle(&self, id: &str) -> bool {
+    async fn unload_if_idle(&self, id: &str) -> bool {
         let Ok(lock) = self.lock_of(id) else {
             return false;
         };

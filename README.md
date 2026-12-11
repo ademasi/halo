@@ -306,17 +306,18 @@ Known differences from the real APIs:
   thread. Running requests finish, new ones get 503 meanwhile, then halod exits with 75 and
   systemd starts a fresh one with nothing loaded but the pinned models (`halo unload` to
   answering again: ~3.5 s). Vision nets and manifest ASR models (Cohere, Parakeet) load and
-  unload normally.
+  unload in-process, which gives their host RAM back but not their network groups (below).
 - **26 network groups per device.** HailoRT configures at most 26 network groups ("core ops")
   on the device, for every process together: Cohere Transcribe takes 14, Parakeet 9,
-  Qwen3-VL-2B 3, Whisper and Qwen3-1.7B 2, a vision net 1. Before a load halod checks the
-  model's network groups and `device_mb` against what is left. If it does not fit, idle
-  vision nets and manifest ASR models are unloaded, least recently used first; if only the
-  GenAI models' room would do and every non-pinned model is idle, halod restarts (503, the
-  retry finds the room); otherwise the request is refused with a message naming what holds
-  the device (503, or 409 when the model cannot fit beside the pinned models). Pinned models
-  and models with requests running or queued are never evicted. `/halo/status`, `halo models`
-  and the dashboard show the network groups and device memory in use.
+  Qwen3-VL-2B 3, Whisper and Qwen3-1.7B 2, a vision net 1. A model keeps them, and most of its
+  device memory, from its first load until halod restarts, unloaded or not (HailoRT keeps every
+  core op it configured; loading the same model again reuses them). Before a load halod checks
+  a new model's network groups and `device_mb` against what is left. If it does not fit and
+  every non-pinned model is idle, halod restarts (503, the retry finds the room); otherwise
+  the request is refused with a message naming what holds the device (503, or 409 when the
+  model cannot fit beside the pinned models). Pinned models and models used in the last 5 s
+  are never taken down. `/halo/status`, `halo models` and the dashboard show the network
+  groups and device memory in use.
 - **Nothing else may use the Hailo's GenAI while halod runs**, not even with the same VDevice
   group: two GenAI processes can freeze the chip. Stop halod (`systemctl --user stop halod`)
   before running other GenAI programs or the device tests.

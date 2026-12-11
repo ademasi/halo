@@ -11,7 +11,8 @@
 //! gives almost none of its device memory back. To free the chip halod
 //! restarts instead (see `recycle`). The device takes one LLM/VLM at a time;
 //! a request for a second one is refused with 409, never swapped in. A load
-//! must fit the device's network groups and memory (see `budget`).
+//! must fit the device's network groups and memory, which any model keeps
+//! from its first load until the restart (see `budget`).
 //!
 //! Locking: `slots` and `records` are short parking_lot locks, never held
 //! across an await (lock order slots → queue). Each model also has an async
@@ -181,7 +182,7 @@ pub enum ManagerError {
     #[error("{holder} is loaded; unload it first (halod restarts to free the chip), then {model} can load")]
     LlmSlotTaken { model: String, holder: String },
     /// The model's network groups or device memory do not fit beside the
-    /// loaded models, and nothing that may go makes room (see `budget`).
+    /// models on the device, and a restart may not make room (see `budget`).
     /// `permanent`: it cannot fit beside the pinned models.
     #[error("{msg}")]
     DeviceFull {
@@ -253,8 +254,8 @@ pub struct Options {
     /// GenAI loads back off (see `failures`); None = not counted.
     pub failed_loads: Option<PathBuf>,
     /// A model used this recently counts as in use for the device budget,
-    /// so that one serving a stream of requests is not evicted in the gap
-    /// between two of them (see `budget`).
+    /// so that a restart for room does not take down one serving a stream
+    /// of requests in the gap between two of them (see `budget`).
     pub evict_grace: Duration,
 }
 
@@ -294,8 +295,12 @@ struct Slot {
     device_mb: u64,
     /// Network groups it configures on the device.
     network_groups: u32,
-    /// HailoRT GenAI (Whisper, LLM, VLM): only a restart frees it.
+    /// HailoRT GenAI (Whisper, LLM, VLM): only a restart closes it.
     genai: bool,
+    /// Loaded at least once since halod started: its network groups and
+    /// most of its device memory stay taken until the process exits, loaded
+    /// or not (see `budget`).
+    configured: bool,
     state: ModelState,
     worker: Option<Worker>,
     /// Requests its lanes are running.
@@ -371,6 +376,7 @@ impl Manager {
                     device_mb: device_mb_estimate(spec, &hef),
                     network_groups: network_groups_of(&*device, spec, &hef),
                     genai: halo_hailo::is_genai(spec.kind, &hef),
+                    configured: false,
                     state: if present {
                         ModelState::Unloaded
                     } else {
@@ -688,6 +694,12 @@ impl Slot {
             .then(|| self.max_context.unwrap_or(DEFAULT_CONTEXT))
     }
 
+    /// Holds network groups on the device: configured since the start, or
+    /// being configured.
+    fn on_device(&self) -> bool {
+        self.configured || self.worker.is_some() || self.state == ModelState::Loading
+    }
+
     fn queue_len(&self) -> usize {
         self.worker.as_ref().map_or(0, |w| w.queue.len())
     }
@@ -769,11 +781,7 @@ impl Inner {
         let (temperature_c, error) = self.health.snapshot();
         let slots = self.slots.lock();
         let models = slots.iter().map(Slot::info).collect();
-        let on_device = || {
-            slots
-                .iter()
-                .filter(|s| s.worker.is_some() || s.state == ModelState::Loading)
-        };
+        let on_device = || slots.iter().filter(|s| s.on_device());
         let mem_used_est_mb = on_device().map(|s| s.device_mb).sum();
         let network_groups_used = on_device().map(|s| s.network_groups).sum();
         drop(slots);

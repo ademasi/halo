@@ -365,7 +365,7 @@ impl Config {
 
     /// How long every loaded GenAI model must sit idle before halod
     /// restarts to free the device (and a classic-net ASR model before it
-    /// is unloaded).
+    /// is unloaded, which gives its host RAM back).
     pub fn genai_idle_recycle(&self) -> Option<Duration> {
         let secs = self.genai_idle_recycle_s;
         (secs > 0).then(|| Duration::from_secs(secs))

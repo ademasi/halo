@@ -47,8 +47,11 @@ conversion repository.
 ```
 
 The device holds at most 26 network groups (HailoRT's context-switch table, shared by every process): this
-model uses 9, Cohere 14, Qwen3-VL-2B 3; halod counts them in the HEFs and makes room or refuses a load that
-would go over. `device_mb` is what the device budget reserves for the load (default: the nets' HEF sizes
+model uses 9, Cohere 14, Qwen3-VL-2B 3; halod counts them in the HEFs, and a load that would go over gets a
+restart that makes room, or a refusal. Unloading the model does not give them back before the restart. With this
+model and Cohere pinned, the device's reading with only those two loaded varied from 2.7 to 3.8 GB between
+restarts (2026-12-11), so Qwen3-VL-2B (~4 GB once it has answered) fits beside them only some of the time;
+halod refuses it with 503 when the reading leaves less than its `device_mb`. `device_mb` is what the device budget reserves for the load (default: the nets' HEF sizes
 × 1.1 + 30, ~1270 MB here, short of the 1615 measured). With `HALO_PARAKEET_DEBUG` set, halod prints each window's timings and token ids to stderr.
 
 ## Measured (Hailo-10H on a Raspberry Pi CM5, HailoRT 5.5, 400 clips)

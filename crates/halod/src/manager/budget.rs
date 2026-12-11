@@ -7,38 +7,39 @@
 //! Qwen3-VL-2B 3, Whisper and Qwen3-1.7B 2, a vision net 1. The device's own
 //! memory (7.2 GB on the Hailo-10H) is the other limit.
 //!
-//! Before a load, under the load gate, halod checks that the model's
-//! network groups fit beside the loaded models' within
-//! `device_network_groups − network_group_reserve`, and that its `device_mb`
-//! fits in the device memory that is free (the device's reading, else the
-//! loaded models' estimates) less `device_mem_reserve_mb`. If not, it makes
-//! room, never touching a pinned model or one in use (requests running or
-//! queued, or one finished less than [`super::Options::evict_grace`] ago,
-//! so that a model serving a stream of requests is not evicted in the gap
-//! between two of them):
+//! Closing a model gives neither back. The VDevice keeps every core op it
+//! configured until it is released (HailoRT 5.5 `VDeviceBase::configure`
+//! holds them in `m_vdevice_core_ops`, and the device's count of core ops
+//! only grows meanwhile); halod has one VDevice for its whole life, so what
+//! a model configured stays on the device until the process exits, unloaded
+//! or not. Loading it again with the same HEF and settings reuses the same
+//! core ops (and most of the memory): that is free.
 //!
-//! 1. idle classic nets (vision nets and manifest ASR models such as Cohere
-//!    and Parakeet, which give the device back when closed) are closed,
-//!    least recently used first, until the model fits;
-//! 2. when that is not enough but a restart would be (GenAI models free the
-//!    device only with the process, see `recycle`), and every non-pinned
-//!    model is idle, halod restarts: the request gets 503 with
-//!    `Retry-After`, and its retry finds the room;
-//! 3. otherwise the load is refused with [`super::ManagerError::DeviceFull`],
+//! So before a load, under the load gate, halod checks that a model not
+//! configured yet fits beside the ones configured since it started, within
+//! `device_network_groups − network_group_reserve`, and that its
+//! `device_mb` fits in the device memory that is free (the device's
+//! reading, else the configured models' estimates) less
+//! `device_mem_reserve_mb`. If not:
+//!
+//! 1. when it fits beside the pinned models and every non-pinned model on
+//!    the device is idle (no request running or queued, none finished less
+//!    than [`super::Options::evict_grace`] ago), halod restarts: the request
+//!    gets 503 with `Retry-After`, the pinned models come back, and the
+//!    retry finds the room;
+//! 2. otherwise the load is refused with [`super::ManagerError::DeviceFull`],
 //!    naming what holds the device: 503 while models in use hold it, 409
 //!    when the model cannot fit beside the pinned models at all.
+//!
+//! A pinned model or one in use is never taken down for room.
 
 use std::sync::Arc;
 
 use halo_proto::{ModelState, now_ms};
-use tracing::{info, warn};
+use tracing::warn;
 
 use super::health::HANG_AFTER;
 use super::{Inner, ManagerError};
-
-/// Re-planning rounds before giving up (models keep getting busy between
-/// the plan and their unload).
-const MAX_ROUNDS: usize = 8;
 
 /// A catalog model as the planner sees it.
 #[derive(Debug, Clone)]
@@ -47,14 +48,13 @@ pub(super) struct Entry {
     pub network_groups: u32,
     pub device_mb: u64,
     pub pinned: bool,
-    /// HailoRT GenAI (Whisper, LLM, VLM): only a restart frees its device.
-    pub genai: bool,
-    /// On the device: loaded, or still unloading.
+    /// Configured on the device since halod started (loaded, or loaded
+    /// once): its network groups stay taken until the restart.
+    pub configured: bool,
+    /// Loaded now: a restart takes it down.
     pub loaded: bool,
-    /// Loaded, with nothing running or queued.
-    pub idle: bool,
-    /// Unix ms; 0 = never.
-    pub last_used: u64,
+    /// Loaded, with requests running or queued, or used moments ago.
+    pub busy: bool,
 }
 
 /// What loads may still take.
@@ -65,13 +65,14 @@ pub(super) struct Room {
     /// Device memory a load may take now, in MB, the reserve already kept
     /// back (may be negative); None = unknown, not checked.
     pub free_mb: Option<i64>,
+    /// Device memory all models together may take (the total less the
+    /// reserve): what a restart leaves to the pinned models and this one.
+    pub usable_mb: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Plan {
     Fits,
-    /// Close these idle classic nets, in this order, then it fits.
-    Evict(Vec<String>),
     /// Only a restart frees enough; why.
     Restart(String),
     /// Nothing that may go makes room. `permanent`: it cannot fit beside the
@@ -87,7 +88,11 @@ pub(super) fn plan(id: &str, entries: &[Entry], room: Room) -> Plan {
     let Some(me) = entries.iter().find(|e| e.id == id) else {
         return Plan::Fits;
     };
-    let others: Vec<&Entry> = entries.iter().filter(|e| e.id != id && e.loaded).collect();
+    if me.configured {
+        // Its core ops are still on the device: a reload takes them again.
+        return Plan::Fits;
+    }
+    let others: Vec<&Entry> = entries.iter().filter(|e| e.id != id && e.configured).collect();
     let used: u32 = others.iter().map(|e| e.network_groups).sum();
     let fits = |in_use: u32, free_mb: Option<i64>| {
         in_use + me.network_groups <= room.network_groups && free_mb.is_none_or(|f| me.device_mb as i64 <= f)
@@ -96,52 +101,26 @@ pub(super) fn plan(id: &str, entries: &[Entry], room: Room) -> Plan {
         return Plan::Fits;
     }
 
-    // 1. Idle classic nets, least recently used first.
-    let mut victims: Vec<&Entry> = others
-        .iter()
-        .copied()
-        .filter(|e| e.idle && !e.pinned && !e.genai)
-        .collect();
-    victims.sort_by_key(|e| e.last_used);
-    let (mut in_use, mut free, mut chosen) = (used, room.free_mb, Vec::new());
-    for v in victims {
-        in_use -= v.network_groups;
-        free = free.map(|f| f + v.device_mb as i64);
-        chosen.push(v.id.clone());
-        if fits(in_use, free) {
-            return Plan::Evict(chosen);
-        }
-    }
-
-    // 2. A restart: every non-pinned model goes, every pinned one comes back.
+    // 1. A restart: everything on the device goes, the pinned models come
+    // back. Judged on the estimates, not on the reading: models take more
+    // than estimated (a vision net's on-device NMS buffers), and only a
+    // restart shows how much. A restart is planned only while a non-pinned
+    // model is on the device, so a wrong guess costs one, not a loop.
     let pinned = |e: &&Entry| e.pinned && e.id != id;
     let pinned_ng: u32 = entries.iter().filter(pinned).map(|e| e.network_groups).sum();
-    let free_after = room.free_mb.map(|f| {
-        let dropped: i64 = others.iter().filter(|e| !e.pinned).map(|e| e.device_mb as i64).sum();
-        let reloaded: i64 = entries
-            .iter()
-            .filter(pinned)
-            .filter(|e| !e.loaded)
-            .map(|e| e.device_mb as i64)
-            .sum();
-        f + dropped - reloaded
-    });
-    let beside_pinned = fits(pinned_ng, free_after);
-    let genai_in_the_way: Vec<&str> = others
-        .iter()
-        .filter(|e| !e.pinned && e.genai)
-        .map(|e| e.id.as_str())
-        .collect();
-    let in_use_by_requests = others.iter().any(|e| !e.pinned && !e.idle);
+    let pinned_mb: i64 = entries.iter().filter(pinned).map(|e| e.device_mb as i64).sum();
+    let beside_pinned = fits(pinned_ng, room.usable_mb.map(|u| u - pinned_mb));
+    let freed: Vec<&str> = others.iter().filter(|e| !e.pinned).map(|e| e.id.as_str()).collect();
+    let in_use = others.iter().any(|e| !e.pinned && e.busy);
     let short = shortfall(me, used, room);
-    if beside_pinned && !genai_in_the_way.is_empty() && !in_use_by_requests {
+    if beside_pinned && !freed.is_empty() && !in_use {
         return Plan::Restart(format!(
-            "making room for {id} ({short}): {} only free the device with the process",
-            genai_in_the_way.join(", ")
+            "making room for {id} ({short}): only a restart frees what {} took",
+            freed.join(", ")
         ));
     }
 
-    // 3. Refuse.
+    // 2. Refuse.
     let ng_short = used + me.network_groups > room.network_groups;
     let mem_short = room.free_mb.is_some_and(|f| me.device_mb as i64 > f);
     let holders: Vec<String> = others
@@ -156,15 +135,21 @@ pub(super) fn plan(id: &str, entries: &[Entry], room: Room) -> Plan {
             }
             let tag = if e.pinned {
                 " pinned"
-            } else if !e.idle {
+            } else if e.busy {
                 " in use"
+            } else if !e.loaded {
+                " unloaded"
             } else {
                 ""
             };
             format!("{} {}{tag}", e.id, figures.join(" / "))
         })
         .collect();
-    let why = if beside_pinned {
+    let why = if beside_pinned && freed.is_empty() {
+        // Only the pinned models are on the device, and they (or the
+        // runtime) take more than their estimates.
+        "; the device has less than that free beside the pinned models".to_owned()
+    } else if beside_pinned {
         "; models in use hold the rest, retry once they are idle".to_owned()
     } else if entries.iter().any(|e| pinned(&e)) {
         "; it cannot load beside the pinned models".to_owned()
@@ -186,55 +171,26 @@ impl Inner {
     /// holds `id`'s lock and the load gate.
     pub(super) async fn fit_device(self: &Arc<Self>, id: &str) -> Result<(), ManagerError> {
         let reading = self.read_device_memory().await;
-        let used_est = self.on_device_mb();
-        // Freed by the evictions below, which the reading taken before them
-        // does not show.
-        let mut freed_mb = 0i64;
-        let mut stuck: Vec<String> = Vec::new();
-        for _ in 0..MAX_ROUNDS {
-            let mut entries = self.budget_entries();
-            for e in entries.iter_mut().filter(|e| stuck.contains(&e.id)) {
-                e.idle = false;
+        let room = Room {
+            network_groups: self.cfg.network_group_budget(),
+            free_mb: self.device_free_mb(reading, self.on_device_mb()),
+            usable_mb: self.device_usable_mb(reading),
+        };
+        match plan(id, &self.budget_entries(), room) {
+            Plan::Fits => Ok(()),
+            Plan::Restart(why) => {
+                self.request_recycle(why.clone());
+                Err(ManagerError::Restarting(why))
             }
-            let room = Room {
-                network_groups: self.cfg.network_group_budget(),
-                free_mb: self.device_free_mb(reading, used_est).map(|f| f + freed_mb),
-            };
-            match plan(id, &entries, room) {
-                Plan::Fits => return Ok(()),
-                Plan::Evict(victims) => {
-                    for v in victims {
-                        let mb = self.with_slot(&v, |s| s.device_mb).unwrap_or(0);
-                        info!("unloading idle {v} to make room on the device for {id}");
-                        if self.unload_if_idle(&v).await {
-                            freed_mb += mb as i64;
-                        } else {
-                            stuck.push(v);
-                            break;
-                        }
-                    }
-                }
-                Plan::Restart(why) => {
-                    self.request_recycle(why.clone());
-                    return Err(ManagerError::Restarting(why));
-                }
-                Plan::Full { msg, permanent } => {
-                    warn!("{msg}");
-                    return Err(ManagerError::DeviceFull {
-                        model: id.into(),
-                        msg,
-                        permanent,
-                    });
-                }
+            Plan::Full { msg, permanent } => {
+                warn!("{msg}");
+                Err(ManagerError::DeviceFull {
+                    model: id.into(),
+                    msg,
+                    permanent,
+                })
             }
         }
-        let msg = format!("device full: no room for {id}, the models in the way keep getting requests");
-        warn!("{msg}");
-        Err(ManagerError::DeviceFull {
-            model: id.into(),
-            msg,
-            permanent: false,
-        })
     }
 
     fn budget_entries(&self) -> Vec<Entry> {
@@ -242,43 +198,51 @@ impl Inner {
         self.slots
             .lock()
             .iter()
-            .map(|s| Entry {
-                id: s.spec.id.clone(),
-                network_groups: s.network_groups,
-                device_mb: s.device_mb,
-                pinned: s.spec.pinned,
-                genai: s.genai,
-                loaded: s.worker.is_some(),
-                idle: s.worker.is_some()
-                    && s.state == ModelState::Ready
-                    && s.running == 0
-                    && s.queue_len() == 0
-                    && s.last_used.unwrap_or(0) <= recent,
-                last_used: s.last_used.unwrap_or(0),
+            .map(|s| {
+                let loaded = s.worker.is_some();
+                Entry {
+                    id: s.spec.id.clone(),
+                    network_groups: s.network_groups,
+                    device_mb: s.device_mb,
+                    pinned: s.spec.pinned,
+                    configured: s.on_device(),
+                    loaded,
+                    busy: loaded
+                        && (s.state != ModelState::Ready
+                            || s.running > 0
+                            || s.queue_len() > 0
+                            || s.last_used.unwrap_or(0) > recent),
+                }
             })
             .collect()
     }
 
-    /// Estimated device memory of the models on the device.
+    /// Estimated device memory of the models configured on the device.
     fn on_device_mb(&self) -> u64 {
         self.slots
             .lock()
             .iter()
-            .filter(|s| s.worker.is_some() || s.state == ModelState::Loading)
+            .filter(|s| s.on_device())
             .map(|s| s.device_mb)
             .sum()
     }
 
-    /// Device memory a load may take: the total (config, else the reading,
-    /// else the device's nominal size) less what is in use (the reading,
-    /// else `used_est_mb`) less the reserve. None if the total is unknown.
+    /// Device memory a load may take: [`Self::device_usable_mb`] less what
+    /// is in use (the reading, else `used_est_mb`). None if the total is
+    /// unknown.
     pub(super) fn device_free_mb(&self, reading: Option<(u64, u64)>, used_est_mb: u64) -> Option<i64> {
+        let used = reading.map_or(used_est_mb, |(used, _)| used);
+        Some(self.device_usable_mb(reading)? - used as i64)
+    }
+
+    /// Device memory all models together may take: the total (config, else
+    /// the reading, else the device's nominal size) less the reserve.
+    fn device_usable_mb(&self, reading: Option<(u64, u64)>) -> Option<i64> {
         let total = Some(self.cfg.device_mem_mb)
             .filter(|&mb| mb > 0)
             .or(reading.map(|(_, total)| total))
             .or_else(|| self.device.memory_mb())?;
-        let used = reading.map_or(used_est_mb, |(used, _)| used);
-        Some(total as i64 - used as i64 - self.cfg.device_mem_reserve_mb as i64)
+        Some(total as i64 - self.cfg.device_mem_reserve_mb as i64)
     }
 
     /// A fresh `(used, total)` reading of the device memory, also kept for
@@ -319,7 +283,7 @@ impl Inner {
         }
         let mb: u64 = pinned.iter().map(|p| p.2).sum();
         let reading = self.read_device_memory().await;
-        if let Some(free) = self.device_free_mb(reading.map(|(_, total)| (0, total)), 0)
+        if let Some(free) = self.device_usable_mb(reading)
             && mb as i64 > free
         {
             warn!(
@@ -355,24 +319,29 @@ fn shortfall(me: &Entry, used: u32, room: Room) -> String {
 mod tests {
     use super::*;
 
-    /// `(id, network groups, device MB)`, unloaded, not pinned, classic.
+    /// `(id, network groups, device MB)`, never loaded, not pinned.
     fn entry(id: &str, network_groups: u32, device_mb: u64) -> Entry {
         Entry {
             id: id.into(),
             network_groups,
             device_mb,
             pinned: false,
-            genai: false,
+            configured: false,
             loaded: false,
-            idle: false,
-            last_used: 0,
+            busy: false,
         }
     }
 
-    fn loaded(mut e: Entry, last_used: u64) -> Entry {
+    /// Loaded now, idle.
+    fn loaded(mut e: Entry) -> Entry {
+        e.configured = true;
         e.loaded = true;
-        e.idle = true;
-        e.last_used = last_used;
+        e
+    }
+
+    /// Loaded once since the start, unloaded since.
+    fn unloaded(mut e: Entry) -> Entry {
+        e.configured = true;
         e
     }
 
@@ -381,63 +350,72 @@ mod tests {
         e
     }
 
-    fn genai(mut e: Entry) -> Entry {
-        e.genai = true;
-        e
-    }
-
     fn busy(mut e: Entry) -> Entry {
-        e.idle = false;
+        e.busy = true;
         e
     }
 
     const ROOM: Room = Room {
         network_groups: 26,
         free_mb: None,
+        usable_mb: None,
     };
 
     /// Cohere (14) and Parakeet (9) pinned and loaded: 23 of 26.
     fn asr_pair() -> Vec<Entry> {
         vec![
-            loaded(pinned(entry("cohere", 14, 700)), 1),
-            loaded(pinned(entry("fluid", 9, 1600)), 2),
+            loaded(pinned(entry("cohere", 14, 700))),
+            loaded(pinned(entry("fluid", 9, 1600))),
         ]
     }
 
     #[test]
-    fn what_fits_just_loads() {
+    fn what_fits_just_loads_and_a_reload_is_free() {
         let mut e = asr_pair();
-        e.push(genai(entry("qwen", 3, 3400)));
+        e.push(entry("qwen", 3, 3400));
         assert_eq!(plan("qwen", &e, ROOM), Plan::Fits, "23 + 3 = 26");
         assert_eq!(plan("unknown", &e, ROOM), Plan::Fits);
+        // Full, but yolo's core ops are still on the device.
+        e[2] = loaded(e[2].clone());
+        e.push(unloaded(entry("yolo", 1, 40)));
+        assert_eq!(plan("yolo", &e, ROOM), Plan::Fits, "26 + 1, configured already");
     }
 
     #[test]
-    fn idle_classic_nets_go_least_recently_used_first_and_no_more_than_needed() {
+    fn unloaded_models_hold_their_network_groups_until_a_restart() {
         let mut e = asr_pair();
         e.extend([
-            loaded(entry("yolo_old", 1, 40), 10),
-            loaded(entry("yolo_new", 1, 40), 30),
-            loaded(entry("pose", 1, 60), 20),
-            genai(entry("whisper", 2, 450)),
+            unloaded(entry("yolo_a", 1, 40)),
+            loaded(entry("whisper", 2, 450)),
+            entry("yolo_b", 1, 40),
         ]);
-        // 23 + 3 = 26 in use; whisper needs 2: the two oldest go.
+        // 23 + 1 + 2 = 26 configured, though yolo_a is closed.
         assert_eq!(
-            plan("whisper", &e, ROOM),
-            Plan::Evict(vec!["yolo_old".into(), "pose".into()])
+            plan("yolo_b", &e, ROOM),
+            Plan::Restart(
+                "making room for yolo_b (1 network group, 26 of 26 are in use): \
+                 only a restart frees what yolo_a, whisper took"
+                    .into()
+            )
         );
-        // A net in use is never evicted.
-        e[2] = busy(e[2].clone());
+        // Whisper busy: a restart would take it down.
+        e[3] = busy(e[3].clone());
+        let Plan::Full { msg, permanent } = plan("yolo_b", &e, ROOM) else {
+            panic!()
+        };
+        assert!(!permanent, "fits once whisper is idle");
         assert_eq!(
-            plan("whisper", &e, ROOM),
-            Plan::Evict(vec!["pose".into(), "yolo_new".into()])
+            msg,
+            "device full: yolo_b needs 1 network group, 26 of 26 are in use \
+             (cohere 14 pinned, fluid 9 pinned, yolo_a 1 unloaded, whisper 2 in use); \
+             models in use hold the rest, retry once they are idle"
         );
     }
 
     #[test]
-    fn pinned_models_are_never_evicted_and_never_fitting_is_permanent() {
+    fn pinned_models_are_never_dropped_and_never_fitting_is_permanent() {
         let mut e = asr_pair();
-        e.push(loaded(genai(entry("qwen", 3, 3400)), 5));
+        e.push(loaded(entry("qwen", 3, 3400)));
         e.push(entry("yolo", 1, 40));
         // qwen is idle and not pinned: a restart frees it.
         let Plan::Restart(why) = plan("yolo", &e, ROOM) else {
@@ -447,6 +425,9 @@ mod tests {
             why.starts_with("making room for yolo (1 network group, 26 of 26 are in use)"),
             "{why}"
         );
+        // Busy pinned models do not stop the restart; they come back.
+        e[0] = busy(e[0].clone());
+        assert!(matches!(plan("yolo", &e, ROOM), Plan::Restart(_)));
         // Beside the pinned models alone it can never fit.
         e.push(entry("big", 4, 100));
         let Plan::Full { msg, permanent } = plan("big", &e, ROOM) else {
@@ -458,34 +439,9 @@ mod tests {
             "device full: big needs 4 network groups, 26 of 26 are in use \
              (cohere 14 pinned, fluid 9 pinned, qwen 3); it cannot load beside the pinned models"
         );
-    }
-
-    #[test]
-    fn genai_models_only_go_by_restart_and_only_when_nothing_is_in_use() {
-        let mut e = asr_pair();
-        e.extend([
-            loaded(genai(entry("whisper", 2, 450)), 5),
-            loaded(entry("yolo", 1, 40), 6),
-            genai(entry("qwen", 3, 3400)),
-        ]);
-        // 26 in use, qwen needs 3: yolo alone frees 1, so restart.
-        assert!(matches!(plan("qwen", &e, ROOM), Plan::Restart(_)));
-        // With the vision net in use, no restart (it would take it down).
-        e[3] = busy(e[3].clone());
-        let Plan::Full { msg, permanent } = plan("qwen", &e, ROOM) else {
-            panic!()
-        };
-        assert!(!permanent, "fits once yolo is idle");
-        assert_eq!(
-            msg,
-            "device full: qwen needs 3 network groups, 26 of 26 are in use \
-             (cohere 14 pinned, fluid 9 pinned, whisper 2, yolo 1 in use); \
-             models in use hold the rest, retry once they are idle"
-        );
-        // Whisper busy: the same.
-        e[3].idle = true;
-        e[2] = busy(e[2].clone());
-        assert!(matches!(plan("qwen", &e, ROOM), Plan::Full { permanent: false, .. }));
+        // Only pinned models on the device: a restart frees nothing.
+        let e = vec![loaded(pinned(entry("a", 25, 1))), entry("b", 2, 1)];
+        assert!(matches!(plan("b", &e, ROOM), Plan::Full { permanent: true, .. }));
     }
 
     #[test]
@@ -494,13 +450,14 @@ mod tests {
         // after a restart too.
         let e = vec![
             pinned(entry("cohere", 14, 700)),
-            loaded(pinned(entry("fluid", 9, 1600)), 1),
-            loaded(genai(entry("whisper", 2, 450)), 2),
-            genai(entry("qwen", 3, 3400)),
+            loaded(pinned(entry("fluid", 9, 1600))),
+            loaded(entry("whisper", 2, 450)),
+            entry("qwen", 3, 3400),
         ];
         let room = |network_groups| Room {
             network_groups,
             free_mb: None,
+            usable_mb: None,
         };
         // 9 + 2 in use, + 3 = 14.
         assert_eq!(plan("qwen", &e, room(14)), Plan::Fits);
@@ -513,37 +470,51 @@ mod tests {
     fn device_memory_is_budgeted_too() {
         let mut e = asr_pair();
         e.extend([
-            loaded(entry("yolo", 1, 40), 3),
-            loaded(entry("pose", 1, 60), 4),
-            genai(entry("qwen", 3, 3400)),
+            loaded(entry("yolo", 1, 40)),
+            unloaded(entry("pose", 1, 60)),
+            entry("qwen", 3, 3400),
         ]);
-        let room = |free| Room {
+        // The pinned models take 2300 of `usable`.
+        let room = |free, usable| Room {
             network_groups: 30,
             free_mb: Some(free),
+            usable_mb: Some(usable),
         };
-        assert_eq!(plan("qwen", &e, room(3400)), Plan::Fits);
-        // 3350 free + yolo's 40 is not enough, + pose's 60 is.
-        assert_eq!(
-            plan("qwen", &e, room(3350)),
-            Plan::Evict(vec!["yolo".into(), "pose".into()])
-        );
-        let Plan::Full { msg, permanent } = plan("qwen", &e, room(3000)) else {
+        assert_eq!(plan("qwen", &e, room(3400, 6000)), Plan::Fits);
+        // 3350 free; after a restart 6000 - 2300 = 3700 would be, even if
+        // the estimates of yolo and pose say they free only 100.
+        assert!(matches!(plan("qwen", &e, room(3350, 6000)), Plan::Restart(_)));
+        let Plan::Full { msg, permanent } = plan("qwen", &e, room(3000, 5600)) else {
             panic!()
         };
         assert!(permanent);
         assert_eq!(
             msg,
             "device full: qwen needs ~3400 MB of device memory, 3000 MB are free \
-             (cohere ~700 MB pinned, fluid ~1600 MB pinned, yolo ~40 MB, pose ~60 MB); \
+             (cohere ~700 MB pinned, fluid ~1600 MB pinned, yolo ~40 MB, pose ~60 MB unloaded); \
              it cannot load beside the pinned models"
+        );
+        // Only the pinned models on the device, and the reading says they
+        // take more than estimated: refused, not for good (no restart helps
+        // now, but the reading varies).
+        let pinned_only: Vec<Entry> = e.iter().filter(|x| x.pinned || x.id == "qwen").cloned().collect();
+        assert_eq!(
+            plan("qwen", &pinned_only, room(3200, 6000)),
+            Plan::Full {
+                msg: "device full: qwen needs ~3400 MB of device memory, 3200 MB are free \
+                      (cohere ~700 MB pinned, fluid ~1600 MB pinned); \
+                      the device has less than that free beside the pinned models"
+                    .into(),
+                permanent: false,
+            }
         );
         // Short of both.
         let both = Room {
             network_groups: 26,
             free_mb: Some(-20),
+            usable_mb: Some(6000),
         };
         e[2] = busy(e[2].clone());
-        e[3] = busy(e[3].clone());
         let Plan::Full { msg, .. } = plan("qwen", &e, both) else {
             panic!()
         };

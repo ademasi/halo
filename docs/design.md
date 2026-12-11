@@ -149,20 +149,26 @@ Model states: `absent` (no file), `downloading`, `unloaded`, `loading`, `ready`,
   fails at configure with `HAILO_INVALID_OPERATION`. halod counts each model's network groups in
   its HEFs at start (`Hef::create`, which reads the header, not the weights: 0.1 s for a 3 GB
   LLM), or takes the catalog's `network_groups`: Whisper 2, Qwen3-VL-2B 3, Qwen3-1.7B 2, a
-  vision net 1, Cohere Transcribe 14, a Parakeet model 9. Before a load (under the load gate) the
-  model's network groups must fit beside the loaded ones within `device_network_groups −
-  network_group_reserve`, and its `device_mb` within the device memory a fresh reading shows
-  free, less `device_mem_reserve_mb`. If not, halod makes room without touching a pinned model
-  or one with requests running or queued: idle classic nets go first (vision nets and manifest
-  ASR models, which free the device when closed), least recently used first; when only the
-  GenAI models' room would do and every non-pinned model is idle, halod restarts (§4) and the
-  request gets 503; otherwise the load is refused with a message naming what holds the device:
-  503 while models in use hold it, 409 when it cannot fit beside the pinned models. A pinned
-  model refused that way is left in the `error` state, and halod warns at start when the pinned
-  models cannot all fit. `/halo/status` reports `network_groups_used` / `_max` and
-  `mem_free_mb`, and each model's `network_groups` and `device_mb`.
+  vision net 1, Cohere Transcribe 14, a Parakeet model 9. Closing a model gives neither its
+  network groups nor most of its device memory back: the VDevice keeps every core op it
+  configured until it is released (`VDeviceBase::configure` holds them in `m_vdevice_core_ops`,
+  and the device's count only grows), and halod holds one VDevice for its whole life. A model
+  loaded again with the same HEF and settings reuses its core ops, for free; any other one
+  needs new ones (measured: with 25 configured, a YOLO closed in-process left no room for
+  another, while it loaded again itself). So a model counts from its first load until the
+  restart. Before a load (under the load gate) a model not configured yet must fit beside the
+  configured ones within `device_network_groups − network_group_reserve`, and its `device_mb`
+  within the device memory a fresh reading shows free, less `device_mem_reserve_mb`. If not,
+  and it fits beside the pinned models, and every non-pinned model on the device is idle (no
+  request running or queued, none in the last 5 s), halod restarts (§4) and the request gets
+  503; otherwise the load is refused with a message naming what holds the device: 503 while
+  models in use hold it, 409 when it cannot fit beside the pinned models. A pinned model refused
+  that way is left in the `error` state, and halod warns at start when the pinned models cannot
+  all fit. `/halo/status` reports `network_groups_used` / `_max` (configured since the start)
+  and `mem_free_mb`, and each model's `network_groups` and `device_mb`.
 - **Vision nets** unload in-process after `vision_idle_unload_s`, manifest ASR models after
-  `genai_idle_recycle_s`. GenAI models never do; see the next section.
+  `genai_idle_recycle_s`, which gives their host RAM back (not their network groups). GenAI
+  models never do; see the next section.
 - **Device health.** The temperature is read every second off the async threads, and the
   device's memory every tenth time, over the device connection halod holds. After three failed
   reads the device is flagged in the status and loads get 503 until it answers again. When the
