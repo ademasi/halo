@@ -4,7 +4,8 @@ An inference server for the Hailo-10H M.2 AI accelerator, and a console client f
 
 - **`halod`** (Rust) runs on the machine that holds the Hailo-10H. It owns the chip, loads models
   on demand and speaks the OpenAI and Anthropic APIs (chat, tools, images, transcription), the
-  transcription protocol of [flm-transcribe](#api), and a few vision routes of its own (object
+  transcription protocol of [flm-transcribe](#api), the [Wyoming](#home-assistant-wyoming)
+  speech-to-text protocol of Home Assistant's Assist, and a few vision routes of its own (object
   detection, body pose, faces, face embeddings, classification).
 - **`halo`** runs anywhere on the network: a live dashboard (models, running requests, logs) and
   one-shot commands (`chat`, `see`, `transcribe`, `detect`, `pose`, model control).
@@ -109,6 +110,7 @@ take the defaults below. `config.example.json` is the full default catalog.
 | `default_asr` | `"whisper-small"` | model for transcriptions naming an unknown model |
 | `default_system_prompt` | `"You are a helpful assistant. Answer in the language of the user's question; if unsure, answer in English. Be concise."` | system message added to chat requests that have none (without it Qwen3-VL-2B often answers image questions in Chinese); `""` = none |
 | `models` | the seed catalog | list of model entries, below |
+| `wyoming` | none: off | Wyoming speech-to-text listener, see [Home Assistant (Wyoming)](#home-assistant-wyoming) |
 
 A model entry:
 
@@ -287,6 +289,64 @@ Known differences from the real APIs:
   short or the device is full of models in use (the SDKs wait and retry), other 4xx with
   `x-should-retry: false`.
 
+## Home Assistant (Wyoming)
+
+halod can be the speech-to-text engine of Home Assistant's Assist, or of any other client of the
+[Wyoming protocol](https://github.com/OHF-Voice/wyoming). It is off until the server config has a
+`wyoming` section:
+
+```json
+"wyoming": {"listen": "127.0.0.1:10300", "model": "<asr model id>"}
+```
+
+| key | default | meaning |
+|---|---|---|
+| `listen` | `"127.0.0.1:10300"` | address of the Wyoming listener (TCP) |
+| `model` | `""`: `default_asr` | ASR model for requests that name no catalog ASR model; Home Assistant never names one |
+
+**Wyoming has no authentication**: anyone who reaches `listen` can transcribe. Keep it on
+loopback, which a Home Assistant on the same host reaches (also in Docker with host networking),
+or on a network you trust; halod warns at start when it listens anywhere else.
+
+In Home Assistant: *Settings → Devices & services → Add integration → Wyoming Protocol*, host
+`127.0.0.1`, port `10300`. That adds a speech-to-text entity named `halod`. Pick it as the
+*Speech-to-text* engine of an Assist pipeline (*Settings → Voice assistants*), in a language the
+model speaks. Home Assistant only offers the languages of the models halod lists.
+
+What halod implements:
+
+- `describe` → `info`: one ASR program, `halod`, listing the catalog's ASR models, the default
+  first, with their languages: Whisper's 99, the 25 European languages of Parakeet TDT, the prompt
+  languages of a Cohere Transcribe manifest. A model whose files are missing is listed as not
+  installed.
+- `transcribe` (optional: `name`, a catalog ASR model id or alias, anything else gets the default;
+  `language`, where `fr-CH` means `fr` and none lets the model detect it), then `audio-start`,
+  `audio-chunk`s and `audio-stop`. Any sample rate, 8 to 32-bit samples, any channel count
+  (averaged to mono); 16 kHz 16-bit mono, what Home Assistant sends, goes to the model without
+  resampling. The audio is converted as it arrives and transcribed whole at `audio-stop`, at
+  most 600 s per request (longer recordings: `POST /v1/audio/transcriptions`).
+- The answer: `transcript-start`, a `transcript-chunk` with the transcript so far per decoded
+  window of audio (a command is one), `transcript` (`text`, `language` when one was asked for),
+  `transcript-stop`. Home Assistant reads up to `transcript`.
+- A refusal or failure (device busy, halod restarting, a model that is not an ASR model, bad
+  audio) is one `error` event with `text` and a `code`, the HTTP API's error type
+  (`overloaded_error` where HTTP answers 503).
+- `ping` → `pong`. Clients may connect at once and make several requests per connection; a client
+  that hangs up during its transcription aborts it.
+
+A request goes through the same queue, device budget and dashboard records as an HTTP
+transcription; its peer is `wyoming <ip:port>`. When the model is not on the device, it starts
+loading at `audio-start`; pin it (`"pinned": true`) so that commands never wait for a load.
+`GET /halo/status` (`wyoming`: address, model, connections), `halo models` and the dashboard's
+status line show the listener.
+
+Measured on a CM5 + Hailo-10H with Parakeet TDT (Fluid Speech Pro) pinned, 20 English and French
+voice commands of 1–5 s: the transcript arrives 0.67–0.89 s after `audio-stop` (median 0.72 s with
+audio streamed in real time), which is the model's own time, and is the same text as an upload of
+the same audio to `/v1/audio/transcriptions`. Home Assistant's own client code gets the same
+transcripts. Requests to one model run one at a time: eight clients at once were answered in
+turn, 6.2 s for the last.
+
 ## Limits
 
 - **2048-token context** per request, prompt and answer together, and **~2B-parameter models**:
@@ -341,8 +401,9 @@ Contract tests run real clients against `halod --fake` on a random port; they ne
 [uv](https://docs.astral.sh/uv/):
 
 ```sh
-tests/contract/run.sh                         # anthropic and openai SDKs, flm-transcribe
+tests/contract/run.sh                         # anthropic, openai and wyoming libraries, flm-transcribe
 tests/contract/run.sh anthropic openai        # some suites only
+WYOMING_VERSION=1.10.2 tests/contract/run.sh wyoming   # the wyoming library Home Assistant pins
 FLM_TRANSCRIBE_DIR=<flm-transcribe checkout> tests/contract/run.sh flm   # needs ffmpeg; skipped otherwise
 ```
 

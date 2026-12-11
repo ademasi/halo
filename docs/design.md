@@ -2,8 +2,9 @@
 
 halo is two programs. `halod` runs on the machine that holds a Hailo-10H, owns the chip, loads
 models on demand and answers OpenAI-, Anthropic- and flm-transcribe-compatible HTTP APIs plus a
-few vision routes of its own. `halo` is a console client that can run anywhere on the network:
-a live dashboard and one-shot commands. They talk HTTP; nothing else is shared.
+few vision routes of its own, and, when configured, Home Assistant's Wyoming speech-to-text
+protocol. `halo` is a console client that can run anywhere on the network: a live dashboard and
+one-shot commands. They talk HTTP; nothing else is shared.
 
 This document covers how halod is built and why, and what the Hailo-10H does that shaped it.
 [README.md](../README.md) covers installation and usage; [MODELS.md](../crates/halo-hailo/MODELS.md)
@@ -23,7 +24,8 @@ crates/halo-vision   pure-Rust pre/post-processing: letterbox, resize, NMS parsi
 crates/halod         the server (tokio + axum)
 crates/halo          the client (tokio + reqwest + ratatui + crossterm)
 deploy/halod.service systemd user unit
-tests/contract       the official anthropic/openai SDKs and flm-transcribe against halod --fake
+tests/contract       the official anthropic/openai SDKs, the wyoming library and flm-transcribe
+                     against halod --fake
 tests/bench          vision throughput and latency under concurrent clients, against a halod
 ```
 
@@ -280,6 +282,20 @@ recent requests, `pid`, `started_at`, `rss_mb` and `restarting`. `GET /halo/even
 renders from these only. `POST /halo/models/{id}/load|unload|pull` and `POST
 /halo/requests/{id}/abort` act.
 
+**Wyoming** (`halod/src/wyoming/`, off unless the config has a `wyoming` section). A TCP
+listener of its own, loopback by default: the protocol has no authentication. Events are a JSON
+header line, `data_length` bytes of JSON merged over its `data`, then `payload_length` bytes;
+halod writes them as the Python library does (`data` after the header). Each connection is a
+task; requests on it are sequential, connections are not (at most 64). PCM is converted to
+16 kHz mono f32 chunk by chunk as it arrives (16 kHz mono straight into the buffer, anything else
+through the upload decoder's downmix and FFT resampler), so `audio-stop` finds the buffer ready
+and submits it as one `Job::Asr`, the same job an upload makes: queue, device budget, request
+record, errors. While the job runs the connection only watches for the client hanging up, which
+drops the job handle and aborts it; the answer's events go out in one write per decoded window
+(`transcript-start` + `transcript-chunk`) and one at the end (`transcript` + `transcript-stop`).
+`audio-start` loads the model in the background when it is unloaded, so a cold model loads while
+the user speaks.
+
 ## 6. Hailo-10H findings
 
 Measured on a Raspberry Pi CM5 (8 GB RAM) with a Hailo-10H on a PCIe Gen2 x1 link,
@@ -517,8 +533,9 @@ render tests at 60×20, 80×24 and 120×40.
 
 - `cargo test --workspace`: unit tests, HTTP tests through axum, client tests against a mock
   server and end to end against `halod --fake`, dashboard render tests.
-- `tests/contract/run.sh`: the official `anthropic` and `openai` Python SDKs, and flm-transcribe
-  when `FLM_TRANSCRIBE_DIR` is set, against `halod --fake` on a random port.
+- `tests/contract/run.sh`: the official `anthropic` and `openai` Python SDKs, the `wyoming`
+  library driven the way Home Assistant's integration drives it (`WYOMING_VERSION` pins it), and
+  flm-transcribe when `FLM_TRANSCRIBE_DIR` is set, against `halod --fake` on a random port.
 - `tests/contract/real_chip.py`: the SDKs against a real halod, checking shapes and printing
   timings.
 - Device tests behind `HALO_DEVICE=1` and `#[ignore]`: GenAI (`halo-hailo/tests/genai_device.rs`)
