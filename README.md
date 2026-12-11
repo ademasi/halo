@@ -99,7 +99,11 @@ take the defaults below. `config.example.json` is the full default catalog.
 | `models_dir` | `"$HOME/hailo/models"` | base for relative `hef` paths, and where `pull` downloads |
 | `min_free_mb` | `600` | RAM guard: a load may not leave less host RAM than this |
 | `vision_idle_unload_s` | `120` | idle time before a vision net unloads; `0` = never |
-| `genai_idle_recycle_s` | `600` | idle time of every loaded ASR/LLM/VLM before halod restarts to free the chip; `0` = never |
+| `genai_idle_recycle_s` | `600` | idle time of every loaded GenAI model (Whisper, LLM, VLM) before halod restarts to free the chip, and of a manifest ASR model (Cohere, Parakeet) before it unloads; `0` = never |
+| `device_network_groups` | `26` | network groups the device configures at most, for every process together (HailoRT 5.5) |
+| `network_group_reserve` | `0` | network groups left to other processes on the device |
+| `device_mem_mb` | `0` | device memory; `0` = the device's own reading (7221 MB on the Hailo-10H) |
+| `device_mem_reserve_mb` | `256` | device memory a load must leave free (loaded models grow a little once they run) |
 | `default_chat` | `"qwen3-vl-2b"` | model for chat requests naming an unknown model (`gpt-*`, `claude-*`, …) |
 | `default_vlm` | `"qwen3-vl-2b"` | same, for requests carrying images |
 | `default_asr` | `"whisper-small"` | model for transcriptions naming an unknown model |
@@ -114,9 +118,10 @@ A model entry:
 | `kind` | required | `asr`, `llm`, `vlm`, `detect`, `pose`, `face`, `embed` or `classify` |
 | `hef` | required | path: absolute, `~/`-relative or relative to `models_dir` |
 | `url` | none | where `pull` downloads the HEF from |
-| `pinned` | `false` | load at start and never unload for idleness or room; a pinned ASR/LLM/VLM also keeps halod from its idle restart, so every GenAI model loaded meanwhile stays too |
+| `pinned` | `false` | load at start and never unload for idleness or room; a pinned ASR/LLM/VLM also keeps halod from its idle restart, so every GenAI model loaded meanwhile stays too (until a load needs their room) |
 | `host_mb` | 400 for llm/vlm, else HEF size + 100 | host RAM the load peaks at, for the RAM guard |
-| `device_mb` | HEF size × 1.1 + 30 | Hailo memory the model takes, for the dashboard estimate |
+| `device_mb` | HEF size × 1.1 + 30 (a manifest: its nets' HEFs) | Hailo memory the model takes: what the device budget reserves for its load, and the dashboard's estimate. Set it for models the estimate misses (Qwen3-VL-2B ~4000, Parakeet 1615) |
+| `network_groups` | counted in the HEFs | network groups the model takes on the device (Whisper 2, Qwen3-VL-2B 3, Qwen3-1.7B 2, vision nets 1, a manifest model one per net) |
 | `concurrency` | `4` | vision nets: requests the net works on at once (each with its own device buffers, so the chip pipelines their frames); `1` = one at a time. GenAI models always take one at a time |
 | `batch_size` | HailoRT's (1 for multi-context nets) | vision nets: frames the scheduler runs through each context of a multi-context net before switching (it batches what is queued, up to this); wants `concurrency` at least as high |
 | `nms_score_threshold` | the HEF's (0.2 for the YOLOs) | detect nets: candidates scoring under this are dropped before NMS, so it is a floor under a request's `threshold`: a request asking for less gets boxes from this score up |
@@ -277,8 +282,9 @@ Known differences from the real APIs:
 - `thinking` / `reasoning_effort` are accepted; Qwen3-VL-2B-Instruct does not think, so there is
   usually nothing to return. Anthropic `thinking` blocks carry an empty `signature`.
 - Status codes: 400 for a prompt over the context (both numbers in the message), 409 for a
-  second language model while one is loaded, 503 with `Retry-After: 5` while halod restarts, a
-  queue is full or memory is short (the SDKs wait and retry), other 4xx with
+  second language model while one is loaded or for a model that cannot fit on the device beside
+  the pinned ones, 503 with `Retry-After: 5` while halod restarts, a queue is full, memory is
+  short or the device is full of models in use (the SDKs wait and retry), other 4xx with
   `x-should-retry: false`.
 
 ## Limits
@@ -296,9 +302,21 @@ Known differences from the real APIs:
   the same process fails, and closing a GenAI model frees almost none of its device memory. So
   halod never unloads Whisper, LLM or VLM models while it runs. It restarts to free the chip:
   on `halo unload <genai model>`, after `genai_idle_recycle_s` with every GenAI model idle,
-  after a failed GenAI load, or after a crashed model thread. Running requests finish, new ones
-  get 503 meanwhile, then halod exits with 75 and systemd starts a fresh one with nothing loaded
-  (`halo unload` to answering again: ~3.5 s). Vision nets load and unload normally.
+  when a load only fits without them, after a failed GenAI load, or after a crashed model
+  thread. Running requests finish, new ones get 503 meanwhile, then halod exits with 75 and
+  systemd starts a fresh one with nothing loaded but the pinned models (`halo unload` to
+  answering again: ~3.5 s). Vision nets and manifest ASR models (Cohere, Parakeet) load and
+  unload normally.
+- **26 network groups per device.** HailoRT configures at most 26 network groups ("core ops")
+  on the device, for every process together: Cohere Transcribe takes 14, Parakeet 9,
+  Qwen3-VL-2B 3, Whisper and Qwen3-1.7B 2, a vision net 1. Before a load halod checks the
+  model's network groups and `device_mb` against what is left. If it does not fit, idle
+  vision nets and manifest ASR models are unloaded, least recently used first; if only the
+  GenAI models' room would do and every non-pinned model is idle, halod restarts (503, the
+  retry finds the room); otherwise the request is refused with a message naming what holds
+  the device (503, or 409 when the model cannot fit beside the pinned models). Pinned models
+  and models with requests running or queued are never evicted. `/halo/status`, `halo models`
+  and the dashboard show the network groups and device memory in use.
 - **Nothing else may use the Hailo's GenAI while halod runs**, not even with the same VDevice
   group: two GenAI processes can freeze the chip. Stop halod (`systemctl --user stop halod`)
   before running other GenAI programs or the device tests.

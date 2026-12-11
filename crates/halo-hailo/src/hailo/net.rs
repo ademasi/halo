@@ -50,6 +50,20 @@ unsafe extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
+    fn halo_hef_network_groups(hef: *const c_char, count: *mut u32, err: *mut c_char, err_len: usize) -> c_int;
+}
+
+/// Network groups in the HEF at `hef`, read from the file (no device).
+pub(super) fn hef_network_groups(hef: &Path) -> Result<u32> {
+    if !hef.is_file() {
+        return Err(Error::Hef(format!("{} not found", hef.display())));
+    }
+    let path = CString::new(hef.as_os_str().as_bytes()).map_err(|_| Error::Hef("path contains NUL".into()))?;
+    let (mut count, mut err) = (0u32, ErrBuf::new());
+    // SAFETY: NUL-terminated path, valid out-pointer and error buffer.
+    let status = unsafe { halo_hef_network_groups(path.as_ptr(), &mut count, err.ptr(), err.len()) };
+    err.check(status)?;
+    Ok(count)
 }
 
 #[derive(Clone)]

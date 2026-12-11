@@ -1,5 +1,5 @@
 //! Loading, unloading, the RAM guard, the one-LLM rule, idle unload of
-//! vision nets and pinned models.
+//! classic nets and pinned models. The device budget is in `budget`.
 
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -76,15 +76,13 @@ impl Inner {
         self.load_locked(id).await
     }
 
-    /// Unload a vision net; for a loaded ASR/LLM/VLM decide to restart
+    /// Unload a classic net; for a loaded GenAI model decide to restart
     /// instead and return why (see `recycle`).
     pub(super) async fn unload(self: &Arc<Self>, id: &str) -> Result<Option<String>, ManagerError> {
-        let (kind, loaded) = self
-            .with_slot(id, |s| {
-                (s.spec.kind, s.worker.is_some() || s.state == ModelState::Loading)
-            })
+        let (genai, loaded) = self
+            .with_slot(id, |s| (s.genai, s.worker.is_some() || s.state == ModelState::Loading))
             .ok_or_else(|| ManagerError::UnknownModel(id.into()))?;
-        if kind.is_genai() {
+        if genai {
             if !loaded {
                 return Ok(None);
             }
@@ -96,7 +94,7 @@ impl Inner {
         Ok(None)
     }
 
-    /// Close a model in this process, after its queued jobs: vision nets,
+    /// Close a model in this process, after its queued jobs: classic nets,
     /// and every model when halod exits.
     pub(super) async fn close(self: &Arc<Self>, id: &str) {
         let Ok(lock) = self.lock_of(id) else { return };
@@ -117,8 +115,10 @@ impl Inner {
 
     /// The caller holds the model's lock.
     async fn load_locked(self: &Arc<Self>, id: &str) -> Result<(), ManagerError> {
-        let (kind, hef, host_mb, loaded) = self
-            .with_slot(id, |s| (s.spec.kind, s.hef.clone(), s.host_mb, s.worker.is_some()))
+        let (kind, genai, hef, host_mb, loaded) = self
+            .with_slot(id, |s| {
+                (s.spec.kind, s.genai, s.hef.clone(), s.host_mb, s.worker.is_some())
+            })
             .ok_or_else(|| ManagerError::UnknownModel(id.into()))?;
         if loaded {
             return Ok(());
@@ -130,6 +130,8 @@ impl Inner {
         if kind.is_generative() {
             self.check_llm_slot(id)?;
         }
+        self.refresh_footprint(id).await;
+        self.fit_device(id).await?;
         self.make_room(id, host_mb).await?;
 
         self.set_state(id, ModelState::Loading);
@@ -164,7 +166,7 @@ impl Inner {
         let failed_loads = self.opts.failed_loads.as_deref();
         match result {
             Ok(opened) => {
-                if kind.is_genai() {
+                if genai {
                     failures::record(failed_loads, false);
                 }
                 self.with_slot(id, |s| {
@@ -194,7 +196,7 @@ impl Inner {
                 self.set_state(id, ModelState::Error { msg: e.to_string() });
                 // A failed GenAI load can leave the chip degraded until the
                 // process exits; the next try belongs to a fresh halod.
-                if kind.is_genai() && matches!(e, Error::Runtime(_)) {
+                if genai && matches!(e, Error::Runtime(_)) {
                     failures::record(failed_loads, true);
                     let why = format!("loading {id} failed: {e}");
                     self.request_recycle(why.clone());
@@ -231,6 +233,28 @@ impl Inner {
         }
     }
 
+    /// Count the model's network groups and estimate its device memory
+    /// again, from its files as they are now (pulled, replaced).
+    async fn refresh_footprint(&self, id: &str) {
+        let Some((spec, hef)) = self.with_slot(id, |s| (s.spec.clone(), s.hef.clone())) else {
+            return;
+        };
+        let device = self.device.clone();
+        let counted = tokio::task::spawn_blocking(move || {
+            (
+                super::network_groups_of(&*device, &spec, &hef),
+                super::device_mb_estimate(&spec, &hef),
+            )
+        })
+        .await;
+        if let Ok((network_groups, device_mb)) = counted {
+            self.with_slot(id, |s| {
+                s.network_groups = network_groups;
+                s.device_mb = device_mb;
+            });
+        }
+    }
+
     /// RAM guard: unload idle models, least recently used first, until
     /// loading `need_mb` leaves `min_free_mb`; refuse if that is not enough.
     async fn make_room(self: &Arc<Self>, id: &str, need_mb: u64) -> Result<(), ManagerError> {
@@ -244,12 +268,12 @@ impl Inner {
             if available_mb >= need_mb + min_free_mb {
                 return Ok(());
             }
-            // Only vision nets: closing a GenAI model frees nothing.
+            // Only classic nets: closing a GenAI model frees nothing.
             let victim = self
                 .slots
                 .lock()
                 .iter()
-                .filter(|s| s.is_idle() && s.spec.kind.is_vision_net())
+                .filter(|s| s.is_idle() && !s.genai)
                 .filter(|s| s.spec.id != id && !tried.contains(&s.spec.id))
                 .min_by_key(|s| s.last_used.unwrap_or(0))
                 .map(|s| s.spec.id.clone());
@@ -290,7 +314,7 @@ impl Inner {
 
     /// Unload `id` if it is still idle and nobody else is loading/unloading
     /// or queueing on it. True if it was unloaded.
-    async fn unload_if_idle(&self, id: &str) -> bool {
+    pub(super) async fn unload_if_idle(&self, id: &str) -> bool {
         let Ok(lock) = self.lock_of(id) else {
             return false;
         };
@@ -330,8 +354,9 @@ impl Inner {
     }
 
     /// Periodic housekeeping: drop queued jobs whose client went away,
-    /// unload vision nets idle for `vision_idle_unload_s`, and restart once
-    /// the GenAI models have been idle long enough.
+    /// unload vision nets idle for `vision_idle_unload_s` and manifest ASR
+    /// models idle for `genai_idle_recycle_s`, and restart once the GenAI
+    /// models have been idle long enough.
     pub(super) fn sweep(self: &Arc<Self>) {
         let queues: Vec<_> = self
             .slots
@@ -346,16 +371,17 @@ impl Inner {
         }
 
         self.check_idle_recycle();
-        let Some(idle) = self.cfg.vision_idle_unload() else {
-            return;
-        };
+        let (vision, asr) = (self.cfg.vision_idle_unload(), self.cfg.genai_idle_recycle());
         let now = now_ms();
         let expired: Vec<String> = self
             .slots
             .lock()
             .iter()
-            .filter(|s| s.is_idle() && s.spec.kind.is_vision_net())
-            .filter(|s| now.saturating_sub(s.last_used.unwrap_or(0)) >= idle.as_millis() as u64)
+            .filter(|s| s.is_idle() && !s.genai)
+            .filter(|s| {
+                let after = if s.spec.kind.is_vision_net() { vision } else { asr };
+                after.is_some_and(|a| now.saturating_sub(s.last_used.unwrap_or(0)) >= a.as_millis() as u64)
+            })
             .map(|s| s.spec.id.clone())
             .collect();
         for id in expired {
@@ -376,8 +402,8 @@ impl Inner {
 pub(super) async fn load_pinned(inner: Weak<Inner>, id: String) {
     let Some(strong) = inner.upgrade() else { return };
     let mut delay = strong.opts.retry_delay;
-    let failed = match strong.kind_of(&id) {
-        Some(kind) if kind.is_genai() => failures::count(strong.opts.failed_loads.as_deref()),
+    let failed = match strong.with_slot(&id, |s| s.genai) {
+        Some(true) => failures::count(strong.opts.failed_loads.as_deref()),
         _ => 0,
     };
     drop(strong);
@@ -400,10 +426,14 @@ pub(super) async fn load_pinned(inner: Weak<Inner>, id: String) {
             err,
             ManagerError::OutOfMemory { .. }
                 | ManagerError::DeviceUnavailable(_)
+                | ManagerError::DeviceFull { permanent: false, .. }
                 | ManagerError::Backend(Error::DeviceBusy | Error::Runtime(_))
         );
         if !retry {
             warn!("pinned model {id} not loaded: {err}");
+            if let (ManagerError::DeviceFull { msg, .. }, Some(strong)) = (&err, inner.upgrade()) {
+                strong.set_state(&id, ModelState::Error { msg: msg.clone() });
+            }
             return;
         }
         warn!(

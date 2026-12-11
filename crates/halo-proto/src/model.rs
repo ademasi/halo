@@ -113,9 +113,15 @@ pub struct ModelInfo {
     /// peak), in MB. A loaded model needs far less.
     #[serde(default)]
     pub host_mb: u64,
-    /// Device memory the model takes once loaded, in MB (estimated).
+    /// Device memory the model takes once loaded, in MB: the catalog's
+    /// figure or an estimate from its HEF sizes. The device budget reserves
+    /// it for the load.
     #[serde(default)]
     pub device_mb: u64,
+    /// Network groups ("core ops") the model configures on the device; the
+    /// device has 26, shared by every process.
+    #[serde(default)]
+    pub network_groups: u32,
     /// Token context of llm/vlm models.
     #[serde(default)]
     pub context_length: Option<u32>,
@@ -141,6 +147,7 @@ impl ModelInfo {
             pinned: false,
             host_mb: 0,
             device_mb: 0,
+            network_groups: 0,
             context_length: None,
             last_used: None,
             loaded_since: None,

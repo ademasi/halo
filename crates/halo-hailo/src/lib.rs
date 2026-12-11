@@ -6,7 +6,7 @@
 //! `Send` but not `Sync`.
 
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod chunked;
@@ -16,7 +16,47 @@ pub mod fake;
 mod hailo;
 pub mod parakeet;
 
+use halo_proto::ModelKind;
 pub use halo_proto::Segment;
+
+/// Network groups ("core ops") one device configures at most, shared by
+/// every process using it: HailoRT 5.5's
+/// `CONTROL_PROTOCOL__MAX_CONTEXT_SWITCH_APPLICATIONS`. One more fails to
+/// configure with HAILO_INVALID_OPERATION ("Can't add 1 core-ops from HEF
+/// ... maximum allowed core-ops: 26").
+pub const MAX_NETWORK_GROUPS: u32 = 26;
+
+/// True if `path` is a JSON manifest of classic nets (Cohere Transcribe's
+/// `cohere.json`, a Parakeet `parakeet.json`) rather than a HEF.
+pub fn is_manifest(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "json")
+}
+
+/// The HEFs of a manifest model, in load order; None for a plain HEF or a
+/// manifest that does not parse.
+pub fn manifest_hefs(path: &Path) -> Option<Vec<PathBuf>> {
+    if !is_manifest(path) {
+        return None;
+    }
+    if parakeet::is_parakeet_manifest(path) {
+        let m = parakeet::Manifest::load(path).ok()?;
+        return Some(m.nets().into_iter().map(|n| m.path(&n.hef)).collect());
+    }
+    let m = cohere::Manifest::load(path).ok()?;
+    Some(m.nets().into_iter().map(|n| m.path(&n.hef)).collect())
+}
+
+/// True if the model runs on HailoRT's GenAI API: Whisper HEFs, LLMs and
+/// VLMs. Those give their device back only when the process exits. Classic
+/// nets (vision nets, and ASR models given as a manifest) are freed when
+/// closed.
+pub fn is_genai(kind: ModelKind, hef: &Path) -> bool {
+    match kind {
+        ModelKind::Llm | ModelKind::Vlm => true,
+        ModelKind::Asr => !is_manifest(hef),
+        _ => false,
+    }
+}
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -77,6 +117,13 @@ pub trait Device: Send + Sync {
     /// `(used, total)` MB of the accelerator's memory as the device reports
     /// it, models and runtime together; None if it cannot be read.
     fn memory_reading_mb(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Network groups the model configures on the device once loaded: those
+    /// of its HEF, or the sum over the nets of a manifest model. Read from
+    /// the files without touching the device; None if they cannot be read.
+    fn network_groups(&self, _hef: &Path) -> Option<u32> {
         None
     }
 }

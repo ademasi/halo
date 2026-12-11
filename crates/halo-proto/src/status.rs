@@ -23,6 +23,19 @@ pub struct DeviceStatus {
     /// Hailo-10H) or the nominal size (8192).
     #[serde(default)]
     pub mem_total_mb: Option<u64>,
+    /// Network groups ("core ops") halod's loaded models take on the
+    /// device, and how many it may use: the device's 26 (shared by every
+    /// process on it) minus the configured reserve. 0 of 0 from older
+    /// servers.
+    #[serde(default)]
+    pub network_groups_used: u32,
+    #[serde(default)]
+    pub network_groups_max: u32,
+    /// Device memory a new load may take now, in MB: the total minus what
+    /// is in use (the reading, else the estimate) minus the reserve the
+    /// budget keeps. None if the total is unknown.
+    #[serde(default)]
+    pub mem_free_mb: Option<u64>,
     /// Set while the device does not answer; loads are refused meanwhile.
     #[serde(default)]
     pub error: Option<String>,
@@ -75,6 +88,9 @@ mod tests {
                 mem_used_est_mb: 3400,
                 mem_used_mb: Some(5217),
                 mem_total_mb: Some(7221),
+                network_groups_used: 17,
+                network_groups_max: 26,
+                mem_free_mb: Some(1748),
                 error: None,
             },
             pid: 42,
@@ -96,5 +112,7 @@ mod tests {
         .unwrap();
         assert_eq!((s.pid, s.rss_mb, s.restarting, s.device.error), (0, 0, None, None));
         assert_eq!(s.device.mem_used_mb, None);
+        assert_eq!((s.device.network_groups_used, s.device.network_groups_max), (0, 0));
+        assert_eq!(s.device.mem_free_mb, None);
     }
 }

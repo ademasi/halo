@@ -47,8 +47,9 @@ conversion repository.
 ```
 
 The device holds at most 26 network groups (HailoRT's context-switch table, shared by every process): this
-model uses 9, Cohere 14, Qwen3-VL-2B 3. `device_mb` is only the dashboard's estimate (the default reads the
-manifest's size). With `HALO_PARAKEET_DEBUG` set, halod prints each window's timings and token ids to stderr.
+model uses 9, Cohere 14, Qwen3-VL-2B 3; halod counts them in the HEFs and makes room or refuses a load that
+would go over. `device_mb` is what the device budget reserves for the load (default: the nets' HEF sizes
+× 1.1 + 30, ~1270 MB here, short of the 1615 measured). With `HALO_PARAKEET_DEBUG` set, halod prints each window's timings and token ids to stderr.
 
 ## Measured (Hailo-10H on a Raspberry Pi CM5, HailoRT 5.5, 400 clips)
 

@@ -43,8 +43,10 @@ pub struct TestDevice {
     /// While false, temperature reads fail like on a wedged chip.
     pub responding: Arc<AtomicBool>,
     pub temperature_reads: Arc<AtomicU32>,
-    /// What `memory_reading_mb` answers.
+    /// What `memory_reading_mb` answers, plus `memory_per_live_mb` in use
+    /// for every open LLM and net (`live`).
     pub memory: Option<(u64, u64)>,
+    pub memory_per_live_mb: u64,
 }
 
 impl Default for TestDevice {
@@ -63,6 +65,7 @@ impl Default for TestDevice {
             responding: Arc::new(AtomicBool::new(true)),
             temperature_reads: Arc::default(),
             memory: None,
+            memory_per_live_mb: 0,
         }
     }
 }
@@ -78,7 +81,9 @@ impl Device for TestDevice {
     }
 
     fn memory_reading_mb(&self) -> Option<(u64, u64)> {
+        let live = self.live.load(Ordering::SeqCst).max(0) as u64;
         self.memory
+            .map(|(used, total)| (used + live * self.memory_per_live_mb, total))
     }
 
     fn open_asr(&self, hef: &Path) -> Result<Box<dyn Asr>> {
@@ -257,6 +262,28 @@ pub fn llm_config(ids: &[&str]) -> Config {
     }
 }
 
+/// The device budget's catalog: `qwen` (a VLM, GenAI: 3 network groups),
+/// the nets `yolo1..3` (1 each), the manifest ASR models `cohere` (14) and
+/// `fluid` (9), both pinned, and `whisper` (GenAI ASR: 2). 100 MB of device
+/// memory each, so only the network groups bind.
+pub fn budget_config() -> Config {
+    let mut cfg = llm_config(&["qwen"]);
+    cfg.models[0].kind = ModelKind::Vlm;
+    let asr = |id: &str, hef: &str, network_groups, pinned| ModelSpec {
+        host_mb: Some(100),
+        network_groups,
+        pinned,
+        ..ModelSpec::new(id, ModelKind::Asr, hef)
+    };
+    cfg.models.push(asr("cohere", "cohere/cohere.json", Some(14), true));
+    cfg.models.push(asr("fluid", "fluid/parakeet.json", Some(9), true));
+    cfg.models.push(asr("whisper", "whisper.hef", None, false));
+    for m in &mut cfg.models {
+        m.device_mb = Some(100);
+    }
+    cfg
+}
+
 /// A detection job on a blank image that fills the nets' 640×640 input
 /// across, so the letterbox only pads it: an upscale costs tens of ms in a
 /// debug build, and the timing tests run several at once.
@@ -278,6 +305,7 @@ pub fn test_options() -> Options {
         tick: Duration::from_millis(50),
         retry_delay: Duration::from_millis(20),
         failed_loads: None,
+        evict_grace: Duration::ZERO,
     }
 }
 

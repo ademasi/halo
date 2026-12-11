@@ -250,3 +250,17 @@ extern "C" int halo_net_infer(HaloNet *lane, const uint8_t *rgb, size_t rgb_len,
         return 0;
     });
 }
+
+// Network groups in a HEF, read from the file without the device. Each one
+// takes one of the device's context-switch slots once configured (26 on the
+// 10H, shared by every process). Hef::create reads the HEF's header and
+// metadata, not its weights: ~0.1 s for a 3 GB LLM.
+extern "C" int halo_hef_network_groups(const char *hef, uint32_t *count, char *err, size_t err_len)
+{
+    *count = 0;
+    return halo::guard(err, err_len, [&] {
+        auto parsed = Hef::create(hef).expect("parse HEF");
+        *count = static_cast<uint32_t>(parsed.get_network_groups_names().size());
+        return 0;
+    });
+}

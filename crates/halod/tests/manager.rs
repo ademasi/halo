@@ -792,3 +792,248 @@ async fn a_stuck_device_is_flagged_backs_off_refuses_loads_and_recovers() {
     assert_eq!(m.status().device.temperature_c, Some(50.0));
     assert_eq!(m.load("a").await.unwrap().state, ModelState::Ready);
 }
+
+/// Wait until halod's pinned models `cohere` and `fluid` are loaded.
+async fn pinned_loaded(m: &halod::Manager) {
+    wait_for("the pinned loads", LONG, || {
+        state_of(m, "cohere") == ModelState::Ready && state_of(m, "fluid") == ModelState::Ready
+    })
+    .await;
+}
+
+/// Load `ids` in order, a few ms apart so their last use differs.
+async fn load_all(m: &halod::Manager, ids: &[&str]) {
+    for id in ids {
+        m.load(id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn network_groups(m: &halod::Manager) -> (u32, u32) {
+    let d = m.status().device;
+    (d.network_groups_used, d.network_groups_max)
+}
+
+#[tokio::test]
+async fn the_device_budget_evicts_idle_nets_lru_and_restarts_for_genai_models() {
+    let (m, _) = manager(budget_config(), Arc::new(TestDevice::default()), test_options());
+    m.start();
+    pinned_loaded(&m).await;
+    assert_eq!(network_groups(&m), (23, 26));
+    let ng = |id: &str| m.models().into_iter().find(|i| i.id == id).unwrap().network_groups;
+    assert_eq!(
+        [ng("qwen"), ng("yolo1"), ng("cohere"), ng("fluid"), ng("whisper")],
+        [3, 1, 14, 9, 2],
+        "the catalog's figure, else the usual one of the kind"
+    );
+
+    load_all(&m, &["yolo1", "yolo2"]).await;
+    assert_eq!(network_groups(&m), (25, 26));
+    // Whisper needs 2 of the 1 left: the least recently used net goes.
+    m.load("whisper").await.unwrap();
+    assert_eq!(state_of(&m, "yolo1"), ModelState::Unloaded);
+    assert_eq!(state_of(&m, "yolo2"), ModelState::Ready);
+    assert_eq!(network_groups(&m), (26, 26));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // A net next: yolo2 goes, never Whisper (GenAI) or a pinned model.
+    m.load("yolo3").await.unwrap();
+    assert_eq!(state_of(&m, "yolo2"), ModelState::Unloaded);
+    assert_eq!(state_of(&m, "whisper"), ModelState::Ready);
+
+    // The VLM needs 3: closing yolo3 frees 1, Whisper's 2 only go with the
+    // process. Nothing is closed for nothing; halod restarts instead.
+    let err = m.load("qwen").await.unwrap_err();
+    let ManagerError::Restarting(why) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(
+        why.starts_with("making room for qwen (3 network groups, 26 of 26 are in use): whisper only free"),
+        "{why}"
+    );
+    assert_eq!(err.status_code(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(state_of(&m, "yolo3"), ModelState::Ready);
+    assert_eq!(state_of(&m, "whisper"), ModelState::Ready);
+    let restart = tokio::time::timeout(LONG, m.recycle_requested()).await.unwrap();
+    assert_eq!(&restart, why);
+}
+
+#[tokio::test]
+async fn models_in_use_and_pinned_ones_stay_and_the_refusal_names_them() {
+    let device = Arc::new(TestDevice {
+        job_time: Duration::from_millis(400),
+        ..TestDevice::default()
+    });
+    let (m, _) = manager(budget_config(), device, test_options());
+    m.start();
+    pinned_loaded(&m).await;
+    load_all(&m, &["yolo1", "yolo2", "whisper"]).await; // whisper evicts yolo1
+    assert_eq!(network_groups(&m), (26, 26));
+
+    // yolo2 is busy, and a restart for Whisper would take it down too.
+    let busy = m.submit("yolo2", detect(), "t".into()).await.unwrap();
+    let err = m.submit("yolo3", detect(), "t".into()).await.err().unwrap();
+    let ManagerError::DeviceFull { permanent, .. } = &err else {
+        panic!("{err:?}")
+    };
+    assert!(!permanent);
+    assert_eq!(err.status_code(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        err.to_string(),
+        "device full: yolo3 needs 1 network group, 26 of 26 are in use \
+         (yolo2 1 in use, cohere 14 pinned, fluid 9 pinned, whisper 2); \
+         models in use hold the rest, retry once they are idle"
+    );
+    assert!(m.status().restarting.is_none());
+    let failed = m.status().recent.into_iter().find(|r| r.model == "yolo3").unwrap();
+    assert_eq!(failed.state, RequestState::Failed);
+    assert!(failed.error.unwrap().starts_with("device full"));
+
+    // yolo2 idle again: it goes, and yolo3 fits.
+    busy.finish().await.unwrap();
+    m.load("yolo3").await.unwrap();
+    assert_eq!(state_of(&m, "yolo2"), ModelState::Unloaded);
+    for id in ["cohere", "fluid", "whisper", "yolo3"] {
+        assert!(state_of(&m, id).is_loaded(), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn pinned_models_that_cannot_all_fit_leave_the_last_one_refused_for_good() {
+    let mut cfg = budget_config();
+    cfg.models.push(ModelSpec {
+        network_groups: Some(5),
+        pinned: true,
+        device_mb: Some(100),
+        ..ModelSpec::new("extra", ModelKind::Asr, "extra/cohere.json")
+    });
+    let (m, _) = manager(cfg, Arc::new(TestDevice::default()), test_options());
+    m.start();
+    // 14 + 9 + 5 = 28: whichever loads last does not fit.
+    let refused = |m: &halod::Manager| {
+        m.models()
+            .into_iter()
+            .filter(|i| matches!(i.state, ModelState::Error { .. }))
+            .collect::<Vec<_>>()
+    };
+    wait_for("two pinned loads and a refusal", LONG, || refused(&m).len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let refused = refused(&m).remove(0);
+    let ModelState::Error { msg } = &refused.state else {
+        unreachable!()
+    };
+    assert!(msg.starts_with(&format!("device full: {} needs", refused.id)), "{msg}");
+    assert!(msg.ends_with("it cannot load beside the pinned models"), "{msg}");
+    let loaded = m.models().into_iter().filter(|i| i.state.is_loaded()).count();
+    assert_eq!(loaded, 2);
+    assert!(network_groups(&m).0 <= 26);
+    // Asking for it again gets 409: no retry helps.
+    let err = m.load(&refused.id).await.unwrap_err();
+    assert!(
+        matches!(err, ManagerError::DeviceFull { permanent: true, .. }),
+        "{err:?}"
+    );
+    assert_eq!(err.status_code(), axum::http::StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn manifest_asr_models_unload_in_process_genai_asr_restarts() {
+    let mut cfg = budget_config();
+    for m in &mut cfg.models {
+        m.pinned = false;
+    }
+    cfg.genai_idle_recycle_s = 1;
+    let (m, _) = manager(cfg, Arc::new(TestDevice::default()), test_options());
+    m.start();
+    m.load("cohere").await.unwrap();
+    let (info, why) = m.unload("cohere").await.unwrap();
+    assert_eq!((info.state, why), (ModelState::Unloaded, None), "closed, no restart");
+    m.load("cohere").await.unwrap();
+    assert_eq!(state_of(&m, "cohere"), ModelState::Ready, "and loads again");
+    // Idle for genai_idle_recycle_s: unloaded on its own, no restart.
+    wait_for("the idle unload", LONG, || {
+        state_of(&m, "cohere") == ModelState::Unloaded
+    })
+    .await;
+    assert!(m.status().restarting.is_none());
+
+    m.load("whisper").await.unwrap();
+    let (_, why) = m.unload("whisper").await.unwrap();
+    assert_eq!(why.as_deref(), Some("unload whisper"));
+}
+
+#[tokio::test]
+async fn device_memory_is_budgeted_from_the_reading() {
+    // 4000 MB, 600 for the runtime, 1000 more per open model; 256 kept back.
+    let device = Arc::new(TestDevice {
+        memory: Some((600, 4000)),
+        memory_per_live_mb: 1000,
+        job_time: Duration::from_millis(400),
+        ..TestDevice::default()
+    });
+    let (m, _) = manager(llm_config(&["a"]), device, test_options());
+    load_all(&m, &["yolo1", "yolo2", "yolo3"]).await; // 3144 → 144 MB free
+    // a needs 1000: the least recently used net goes.
+    m.load("a").await.unwrap();
+    assert_eq!(state_of(&m, "yolo1"), ModelState::Unloaded);
+    for id in ["yolo2", "yolo3", "a"] {
+        assert_eq!(state_of(&m, id), ModelState::Ready, "{id}");
+    }
+
+    // Both nets busy: only a restart for a would free enough, and it would
+    // take them down.
+    let busy: Vec<_> = futures::future::join_all(["yolo2", "yolo3"].map(|id| m.submit(id, detect(), "t".into())))
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let err = m.load("yolo1").await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "device full: yolo1 needs ~1000 MB of device memory, 144 MB are free \
+         (a ~1000 MB, yolo2 ~1000 MB in use, yolo3 ~1000 MB in use); \
+         models in use hold the rest, retry once they are idle"
+    );
+    assert_eq!(m.status().device.mem_free_mb, Some(144));
+    for h in busy {
+        h.finish().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_model_used_moments_ago_counts_as_in_use() {
+    let opts = Options {
+        evict_grace: Duration::from_millis(400),
+        ..test_options()
+    };
+    let (m, _) = manager(budget_config(), Arc::new(TestDevice::default()), opts);
+    m.start();
+    pinned_loaded(&m).await;
+    load_all(&m, &["yolo1", "yolo2", "yolo3"]).await;
+    m.submit("yolo1", detect(), "t".into())
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    // yolo2 and yolo3 have been idle for the grace, yolo1 was used again.
+    m.submit("yolo1", detect(), "t".into())
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    m.load("whisper").await.unwrap();
+    assert_eq!(state_of(&m, "yolo1"), ModelState::Ready, "used moments ago");
+    assert_eq!(state_of(&m, "yolo2"), ModelState::Unloaded);
+    assert_eq!(state_of(&m, "yolo3"), ModelState::Unloaded);
+    // Full again (23 + 1 + 2), whisper just loaded, yolo1 just used: wait.
+    let err = m.load("yolo2").await.unwrap_err();
+    assert!(
+        matches!(err, ManagerError::DeviceFull { permanent: false, .. }),
+        "{err:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    m.load("yolo2").await.unwrap();
+    assert_eq!(state_of(&m, "yolo1"), ModelState::Unloaded);
+}

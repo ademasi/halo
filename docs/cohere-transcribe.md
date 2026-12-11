@@ -70,8 +70,9 @@ shapes.
 {"id": "cohere-transcribe-2-nano", "kind": "asr", "hef": "cohere-transcribe-2-nano/cohere.json"}
 ```
 
-`open_asr` sees the `.json` and opens this backend instead of the GenAI Whisper one. As an `asr` model it
-follows the same idle policy as Whisper (`genai_idle_recycle_s`). The HEFs are compiled with
+`open_asr` sees the `.json` and opens this backend instead of the GenAI Whisper one. Its nets are classic
+ones, so halod closes them in-process: after `genai_idle_recycle_s` idle, or to make room on the device,
+without a restart. It takes 14 of the device's 26 network groups (one per HEF). The HEFs are compiled with
 `share_config` (zero-copy): their weights stay in pinned host memory, so the model takes about its HEF size
 in host RAM (`host_mb`, default: the model directory's size + 100 MB) and almost no device memory (the
 device's reading does not move when it loads). With `HALO_COHERE_DEBUG` set, halod prints each window's

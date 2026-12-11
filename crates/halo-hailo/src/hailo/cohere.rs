@@ -39,9 +39,10 @@ pub(super) fn open_asr(dev: &DevicePtr, manifest: &Path) -> Result<Box<dyn Asr>>
     Ok(Box::new(CohereAsr::new(m, HailoCohere { nets })?))
 }
 
-/// True if `hef` names a Cohere model (its manifest) rather than a HEF.
+/// True if `hef` names a manifest model (Cohere or Parakeet) rather than a
+/// HEF.
 pub(super) fn is_manifest(hef: &Path) -> bool {
-    hef.extension().is_some_and(|e| e == "json")
+    crate::is_manifest(hef)
 }
 
 /// Host RAM while loading: the files, read whole, plus room for the

@@ -141,11 +141,28 @@ Model states: `absent` (no file), `downloading`, `unloaded`, `loading`, `ready`,
 - **Aliases.** Any `gpt-*`, `claude-*` or unknown chat model name maps to `default_chat`, or to
   `default_vlm` when the request carries images. `whisper-1` and `whisper-v3` map to
   Whisper-Small.
-- **RAM guard.** Before a load, if `MemAvailable − host_mb < min_free_mb`, idle vision nets are
-  unloaded (least recently used first), then the load is refused with 503. `host_mb` is the
-  load's peak, not its steady state (§6).
-- **Vision nets** unload in-process after `vision_idle_unload_s`. GenAI models never do; see
-  the next section.
+- **RAM guard.** Before a load, if `MemAvailable − host_mb < min_free_mb`, idle vision nets and
+  manifest ASR models are unloaded (least recently used first), then the load is refused with
+  503. `host_mb` is the load's peak, not its steady state (§6).
+- **Device budget.** HailoRT 5.5 configures at most 26 network groups ("core ops") on a device,
+  for every process together (`CONTROL_PROTOCOL__MAX_CONTEXT_SWITCH_APPLICATIONS`); one more
+  fails at configure with `HAILO_INVALID_OPERATION`. halod counts each model's network groups in
+  its HEFs at start (`Hef::create`, which reads the header, not the weights: 0.1 s for a 3 GB
+  LLM), or takes the catalog's `network_groups`: Whisper 2, Qwen3-VL-2B 3, Qwen3-1.7B 2, a
+  vision net 1, Cohere Transcribe 14, a Parakeet model 9. Before a load (under the load gate) the
+  model's network groups must fit beside the loaded ones within `device_network_groups −
+  network_group_reserve`, and its `device_mb` within the device memory a fresh reading shows
+  free, less `device_mem_reserve_mb`. If not, halod makes room without touching a pinned model
+  or one with requests running or queued: idle classic nets go first (vision nets and manifest
+  ASR models, which free the device when closed), least recently used first; when only the
+  GenAI models' room would do and every non-pinned model is idle, halod restarts (§4) and the
+  request gets 503; otherwise the load is refused with a message naming what holds the device:
+  503 while models in use hold it, 409 when it cannot fit beside the pinned models. A pinned
+  model refused that way is left in the `error` state, and halod warns at start when the pinned
+  models cannot all fit. `/halo/status` reports `network_groups_used` / `_max` and
+  `mem_free_mb`, and each model's `network_groups` and `device_mb`.
+- **Vision nets** unload in-process after `vision_idle_unload_s`, manifest ASR models after
+  `genai_idle_recycle_s`. GenAI models never do; see the next section.
 - **Device health.** The temperature is read every second off the async threads, and the
   device's memory every tenth time, over the device connection halod holds. After three failed
   reads the device is flagged in the status and loads get 503 until it answers again. When the
@@ -161,7 +178,8 @@ closes an ASR, LLM or VLM while it runs. To free the chip it restarts:
 
 1. A recycle is requested by `POST /halo/models/{id}/unload` of a loaded GenAI model (answered
    202 with `"restarting": true`), by every loaded GenAI model being idle for
-   `genai_idle_recycle_s` (600 s) with nothing running or queued, by a failed GenAI load, or by
+   `genai_idle_recycle_s` (600 s) with nothing running or queued, by a load that only fits on
+   the device without the idle GenAI models (§3, device budget), by a failed GenAI load, or by
    a model thread that panicked.
 2. From then on new requests get 503 with `Retry-After: 5`; running requests finish.
 3. Once nothing runs, halod closes every model and exits with status 75 (`EX_TEMPFAIL`).

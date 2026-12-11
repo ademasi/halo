@@ -4,18 +4,20 @@
 //! process, an LLM/VLM opened after another one was closed fails
 //! (HAILO_COMMUNICATION_CLOSED while its HEF streams in, or
 //! HAILO_SHUTDOWN_EVENT_SIGNALED), even when it is the same model minutes
-//! later, and the chip can stay degraded until the process exits. Closing an
-//! ASR/LLM/VLM also gives back almost none of its device memory (Qwen2.5-1.5B:
-//! 70 of 2500 MB); only the process exiting does. The first GenAI load of a
-//! fresh process always works, and vision nets load and unload normally.
+//! later, and the chip can stay degraded until the process exits. Closing a
+//! GenAI model (Whisper, LLM, VLM) also gives back almost none of its device
+//! memory (Qwen2.5-1.5B: 70 of 2500 MB); only the process exiting does. The
+//! first GenAI load of a fresh process always works, and classic nets
+//! (vision nets, manifest ASR models) load and unload normally.
 //!
 //! So halod never closes a GenAI model while it runs. When the chip should
 //! be freed (an explicit unload, every GenAI model idle for
-//! `genai_idle_recycle_s`, a failed GenAI load or a model thread panic), the
-//! manager notes why; new requests then get 503 with Retry-After, and once
-//! nothing runs [`Manager::recycle_requested`] resolves. `main` closes every
-//! model and exits with [`EXIT_RECYCLE`]; systemd starts a fresh halod with
-//! nothing loaded.
+//! `genai_idle_recycle_s`, a load that only fits without the GenAI models
+//! (see `budget`), a failed GenAI load or a model thread panic), the manager
+//! notes why; new requests then get 503 with Retry-After, and once nothing
+//! runs [`Manager::recycle_requested`] resolves. `main` closes every model
+//! and exits with [`EXIT_RECYCLE`]; systemd starts a fresh halod with
+//! nothing loaded but the pinned models.
 
 use std::time::Duration;
 
@@ -47,20 +49,21 @@ impl Inner {
         self.recycle.lock().clone()
     }
 
-    /// The idle trigger, called by the sweep: every loaded ASR/LLM/VLM idle
+    /// The idle trigger, called by the sweep: every loaded GenAI model idle
     /// for `genai_idle_recycle_s`, none pinned, and no request or load under
-    /// way.
+    /// way. A pinned ASR/LLM/VLM of either backend (a pinned Cohere too)
+    /// keeps halod up: the restart would cost it a reload of seconds.
     pub(super) fn check_idle_recycle(&self) {
         let Some(after) = self.cfg.genai_idle_recycle() else {
             return;
         };
         let now = now_ms();
         let slots = self.slots.lock();
-        let mut genai = slots
+        let pinned_speech_or_language = slots
             .iter()
-            .filter(|s| s.spec.kind.is_genai() && s.worker.is_some())
-            .peekable();
-        if genai.peek().is_none() {
+            .any(|s| s.spec.pinned && s.spec.kind.is_genai() && s.worker.is_some());
+        let mut genai = slots.iter().filter(|s| s.genai && s.worker.is_some()).peekable();
+        if pinned_speech_or_language || genai.peek().is_none() {
             return;
         }
         let idle = genai.all(|s| {

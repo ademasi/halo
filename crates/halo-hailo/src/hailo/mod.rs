@@ -223,6 +223,14 @@ impl Device for HailoDevice {
         let mb = |kib: i64| u64::try_from(kib).ok().map(|k| k / 1024);
         Some((mb(used)?, mb(total)?))
     }
+
+    /// Every network group of every HEF the model opens (Whisper: encoder
+    /// and decoder; Qwen3-VL-2B: prefill, token-by-token and the vision
+    /// encoder; a manifest model: one per net).
+    fn network_groups(&self, hef: &Path) -> Option<u32> {
+        let hefs = crate::manifest_hefs(hef).unwrap_or_else(|| vec![hef.to_path_buf()]);
+        hefs.iter().map(|h| net::hef_network_groups(h).ok()).sum()
+    }
 }
 
 pub(crate) fn open() -> Result<Arc<dyn Device>> {

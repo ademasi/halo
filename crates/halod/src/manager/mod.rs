@@ -3,19 +3,23 @@
 //! `concurrency` lanes, every other model one), and the request records the
 //! dashboard shows.
 //!
-//! Models load on their first request. Vision nets unload when idle. ASR,
-//! LLM and VLM models (HailoRT GenAI) are never unloaded inside a running
-//! halod: on the Hailo-10H a GenAI model opened after another one was closed
-//! fails to load and can leave the chip degraded, and closing one gives
-//! almost none of its device memory back. To free the chip halod restarts
-//! instead (see `recycle`). The device takes one LLM/VLM at a time; a
-//! request for a second one is refused with 409, never swapped in.
+//! Models load on their first request. Classic nets (vision nets, and ASR
+//! models given as a manifest of nets: Cohere, Parakeet) unload when idle.
+//! HailoRT GenAI models (Whisper, LLM, VLM) are never unloaded inside a
+//! running halod: on the Hailo-10H a GenAI model opened after another one
+//! was closed fails to load and can leave the chip degraded, and closing one
+//! gives almost none of its device memory back. To free the chip halod
+//! restarts instead (see `recycle`). The device takes one LLM/VLM at a time;
+//! a request for a second one is refused with 409, never swapped in. A load
+//! must fit the device's network groups and memory (see `budget`).
 //!
 //! Locking: `slots` and `records` are short parking_lot locks, never held
 //! across an await (lock order slots → queue). Each model also has an async
 //! lock that serializes its load, unload and enqueue, and `load_gate` lets
-//! one model load at a time so the RAM guard sees the previous load's cost.
+//! one model load at a time so the RAM guard and the device budget see the
+//! previous load's cost.
 
+mod budget;
 mod failures;
 mod health;
 mod lifecycle;
@@ -176,6 +180,15 @@ pub enum ManagerError {
     /// The device holds one LLM/VLM at a time and halod does not swap them.
     #[error("{holder} is loaded; unload it first (halod restarts to free the chip), then {model} can load")]
     LlmSlotTaken { model: String, holder: String },
+    /// The model's network groups or device memory do not fit beside the
+    /// loaded models, and nothing that may go makes room (see `budget`).
+    /// `permanent`: it cannot fit beside the pinned models.
+    #[error("{msg}")]
+    DeviceFull {
+        model: String,
+        msg: String,
+        permanent: bool,
+    },
     /// The device stopped answering (see `health`).
     #[error("{0}")]
     DeviceUnavailable(String),
@@ -193,8 +206,11 @@ impl ManagerError {
             Self::WrongKind { .. } | Self::Backend(E::ContextOverflow { .. } | E::Unsupported(_)) => {
                 StatusCode::BAD_REQUEST
             }
-            Self::Absent(_) | Self::LlmSlotTaken { .. } => StatusCode::CONFLICT,
+            Self::Absent(_) | Self::LlmSlotTaken { .. } | Self::DeviceFull { permanent: true, .. } => {
+                StatusCode::CONFLICT
+            }
             Self::OutOfMemory { .. }
+            | Self::DeviceFull { permanent: false, .. }
             | Self::Restarting(_)
             | Self::DeviceUnavailable(_)
             | Self::QueueFull { .. }
@@ -236,7 +252,15 @@ pub struct Options {
     /// File that counts failed GenAI loads across restarts, so that pinned
     /// GenAI loads back off (see `failures`); None = not counted.
     pub failed_loads: Option<PathBuf>,
+    /// A model used this recently counts as in use for the device budget,
+    /// so that one serving a stream of requests is not evicted in the gap
+    /// between two of them (see `budget`).
+    pub evict_grace: Duration,
 }
+
+/// Default [`Options::evict_grace`]: the `Retry-After` of the 503 that a
+/// refusal for it gets.
+pub const EVICT_GRACE: Duration = Duration::from_secs(5);
 
 /// Longest wait between two attempts at loading a pinned model.
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
@@ -253,6 +277,7 @@ impl Options {
             tick: Duration::from_secs(1),
             retry_delay: Duration::from_secs(5),
             failed_loads: (!fake).then(|| runtime_dir.join("halod.failed-loads")),
+            evict_grace: EVICT_GRACE,
         }
     }
 }
@@ -267,6 +292,10 @@ struct Slot {
     host_mb: u64,
     /// Estimated device memory once loaded.
     device_mb: u64,
+    /// Network groups it configures on the device.
+    network_groups: u32,
+    /// HailoRT GenAI (Whisper, LLM, VLM): only a restart frees it.
+    genai: bool,
     state: ModelState,
     worker: Option<Worker>,
     /// Requests its lanes are running.
@@ -340,6 +369,8 @@ impl Manager {
                         .host_mb
                         .unwrap_or_else(|| host_mb_estimate(&*device, spec.kind, &hef)),
                     device_mb: device_mb_estimate(spec, &hef),
+                    network_groups: network_groups_of(&*device, spec, &hef),
+                    genai: halo_hailo::is_genai(spec.kind, &hef),
                     state: if present {
                         ModelState::Unloaded
                     } else {
@@ -414,6 +445,12 @@ impl Manager {
                 tick.tick().await;
                 let Some(inner) = weak.upgrade() else { break };
                 inner.sweep();
+            }
+        });
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            if let Some(inner) = weak.upgrade() {
+                inner.check_pinned_fit().await;
             }
         });
         for spec in self.inner.cfg.models.iter().filter(|m| m.pinned) {
@@ -528,10 +565,10 @@ impl Manager {
         self.inner.info(id)
     }
 
-    /// Unload a vision net after its queued requests. An ASR/LLM/VLM is
-    /// never closed inside a running halod: unloading one makes halod
-    /// restart once nothing runs (see `recycle`), and the second value is
-    /// why it restarts.
+    /// Unload a classic net (vision, manifest ASR) after its queued
+    /// requests. A GenAI model (Whisper, LLM, VLM) is never closed inside a
+    /// running halod: unloading one makes halod restart once nothing runs
+    /// (see `recycle`), and the second value is why it restarts.
     pub async fn unload(&self, id: &str) -> Result<(ModelInfo, Option<String>), ManagerError> {
         let (inner, owned) = (self.inner.clone(), id.to_owned());
         let restarting = detached(async move { inner.unload(&owned).await }).await?;
@@ -607,12 +644,30 @@ fn host_mb_estimate(device: &dyn Device, kind: ModelKind, hef: &Path) -> u64 {
 }
 
 /// Device memory a model takes once loaded: the catalog's `device_mb`, else
-/// HEF size × 1.1 + 30 MB (see `ModelSpec::device_mb`).
+/// its HEFs' size × 1.1 + 30 MB (see `ModelSpec::device_mb`).
 fn device_mb_estimate(spec: &ModelSpec, hef: &Path) -> u64 {
     spec.device_mb.unwrap_or_else(|| {
-        let hef_mb = std::fs::metadata(hef).map_or(0, |m| m.len()) / (1024 * 1024);
-        hef_mb * 11 / 10 + 30
+        let hefs = halo_hailo::manifest_hefs(hef).unwrap_or_else(|| vec![hef.to_path_buf()]);
+        let bytes: u64 = hefs.iter().map(|h| std::fs::metadata(h).map_or(0, |m| m.len())).sum();
+        bytes / (1024 * 1024) * 11 / 10 + 30
     })
+}
+
+/// Network groups a model configures: the catalog's `network_groups`, else
+/// counted in its HEFs, else (files not there yet, or a backend that cannot
+/// read them) a manifest's nets or the usual figure for its kind.
+fn network_groups_of(device: &dyn Device, spec: &ModelSpec, hef: &Path) -> u32 {
+    spec.network_groups
+        .filter(|&n| n > 0)
+        .or_else(|| device.network_groups(hef))
+        .unwrap_or_else(|| match halo_hailo::manifest_hefs(hef) {
+            Some(nets) => nets.len() as u32,
+            None => match spec.kind {
+                ModelKind::Vlm => 3,
+                ModelKind::Llm | ModelKind::Asr => 2,
+                _ => 1,
+            },
+        })
 }
 
 /// Run `f` as its own task, so it completes even when the caller (an HTTP
@@ -651,6 +706,7 @@ impl Slot {
             pinned: self.spec.pinned,
             host_mb: self.host_mb,
             device_mb: self.device_mb,
+            network_groups: self.network_groups,
             context_length: self.context(),
             last_used: self.last_used,
             loaded_since: self.loaded_since,
@@ -713,9 +769,16 @@ impl Inner {
         let (temperature_c, error) = self.health.snapshot();
         let slots = self.slots.lock();
         let models = slots.iter().map(Slot::info).collect();
-        let mem_used_est_mb = slots.iter().filter(|s| s.worker.is_some()).map(|s| s.device_mb).sum();
+        let on_device = || {
+            slots
+                .iter()
+                .filter(|s| s.worker.is_some() || s.state == ModelState::Loading)
+        };
+        let mem_used_est_mb = on_device().map(|s| s.device_mb).sum();
+        let network_groups_used = on_device().map(|s| s.network_groups).sum();
         drop(slots);
         let reading = self.device_memory.lock().0;
+        let mem_free_mb = self.device_free_mb(reading, mem_used_est_mb).map(|f| f.max(0) as u64);
         let records = self.records.lock();
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -733,6 +796,9 @@ impl Inner {
                 mem_used_est_mb,
                 mem_used_mb: reading.map(|(used, _)| used),
                 mem_total_mb: reading.map(|(_, total)| total).or_else(|| self.device.memory_mb()),
+                network_groups_used,
+                network_groups_max: self.cfg.network_group_budget(),
+                mem_free_mb,
                 error,
             },
             models,

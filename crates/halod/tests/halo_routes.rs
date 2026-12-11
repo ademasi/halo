@@ -243,3 +243,47 @@ async fn events_stream_status_model_and_request_events() {
     let Event::Status(s) = ev else { unreachable!() };
     assert!(s.recent.iter().any(|r| r.id == id));
 }
+
+#[tokio::test]
+async fn status_shows_the_device_budget_and_a_model_too_big_gets_409() {
+    let (app, _) = halod::fake_app(Config {
+        token: "secret".into(),
+        device_network_groups: 4,
+        network_group_reserve: 1,
+        ..Config::default()
+    });
+    let (s, body) = call(&app, "POST", "/halo/models/yolov8n/load").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (_, body) = call(&app, "GET", "/halo/status").await;
+    let status: Status = serde_json::from_value(body).unwrap();
+    let d = &status.device;
+    assert_eq!((d.network_groups_used, d.network_groups_max), (1, 3));
+    assert!(d.mem_free_mb.is_some_and(|f| f > 7000), "{d:?}");
+    let qwen = status.models.iter().find(|m| m.id == "qwen3-vl-2b").unwrap();
+    assert_eq!(qwen.network_groups, 3);
+
+    // 1 + 3 of the 3 halod may use, and yolov8n was used just now.
+    let (s, body) = call(&app, "POST", "/halo/models/qwen3-vl-2b/load").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.to_string().contains(
+            "device full: qwen3-vl-2b needs 3 network groups, 1 of 3 are in use (yolov8n 1 in use); \
+             models in use hold the rest, retry once they are idle"
+        ),
+        "{body}"
+    );
+
+    let (app, _) = halod::fake_app(Config {
+        token: "secret".into(),
+        device_network_groups: 2,
+        ..Config::default()
+    });
+    let (s, body) = call(&app, "POST", "/halo/models/qwen3-vl-2b/load").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.to_string().contains(
+            "device full: qwen3-vl-2b needs 3 network groups, 0 of 2 are in use; that is more than the device has"
+        ),
+        "{body}"
+    );
+}

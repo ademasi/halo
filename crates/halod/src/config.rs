@@ -19,10 +19,24 @@ pub struct Config {
     pub min_free_mb: u64,
     /// Idle time after which a vision net is unloaded; 0 = never.
     pub vision_idle_unload_s: u64,
-    /// ASR/LLM/VLM models are never unloaded inside a running halod (see
-    /// `manager::recycle`): once every loaded one has been idle this long and
-    /// no request is running, halod restarts with nothing loaded; 0 = never.
+    /// GenAI models (Whisper, LLM, VLM) are never unloaded inside a running
+    /// halod (see `manager::recycle`): once every loaded one has been idle
+    /// this long and no request is running, halod restarts with nothing
+    /// loaded; 0 = never. An ASR model made of classic nets (a manifest:
+    /// Cohere, Parakeet) is unloaded on its own after this long idle.
     pub genai_idle_recycle_s: u64,
+    /// Network groups ("core ops") the device configures at most, shared by
+    /// every process on it (HailoRT 5.5: 26). A load that would go over
+    /// makes room or is refused (see `manager::budget`).
+    pub device_network_groups: u32,
+    /// Network groups left to other processes on the device.
+    pub network_group_reserve: u32,
+    /// Device memory in MB; 0 = the device's own reading (7221 on the
+    /// Hailo-10H), else its nominal size.
+    pub device_mem_mb: u64,
+    /// Device memory a load must leave free, in MB: loaded models grow a
+    /// little once they run (Qwen3-VL-2B: +210 MB after its first chat).
+    pub device_mem_reserve_mb: u64,
     pub default_chat: String,
     pub default_vlm: String,
     pub default_asr: String,
@@ -54,11 +68,18 @@ pub struct ModelSpec {
     /// llm/vlm, else the HEF size + 100 MB.
     #[serde(default)]
     pub host_mb: Option<u64>,
-    /// Device memory the model takes, in MB, for the dashboard's estimate.
-    /// Default: HEF size × 1.1 + 30 MB (measured with `hailortcli monitor`:
-    /// Whisper-Small 439, Qwen2.5-1.5B 2496, Qwen2-VL-2B 3326).
+    /// Device memory the model takes, in MB: what the device budget
+    /// reserves for its load, and the dashboard's estimate. Default: its
+    /// HEFs' size × 1.1 + 30 MB (measured with `hailortcli monitor`:
+    /// Whisper-Small 439, Qwen2.5-1.5B 2496, Qwen2-VL-2B 3326; it falls
+    /// short for Qwen3-VL-2B, ~3800-4000, and Parakeet, 1615).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_mb: Option<u64>,
+    /// Network groups the model configures on the device. Default: counted
+    /// in its HEFs (Whisper 2, Qwen3-VL-2B 3, Qwen3-1.7B 2, a vision net 1,
+    /// a manifest model one per net).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_groups: Option<u32>,
     /// Vision nets: requests the net works on at once, each on its own
     /// thread with its own device buffers (a lane), so the chip computes one
     /// frame while the host letterboxes the next and decodes the last.
@@ -106,6 +127,7 @@ impl ModelSpec {
             pinned: false,
             host_mb: None,
             device_mb: None,
+            network_groups: None,
             concurrency: None,
             batch_size: None,
             nms_score_threshold: None,
@@ -160,6 +182,10 @@ impl Default for Config {
             min_free_mb: 600,
             vision_idle_unload_s: 120,
             genai_idle_recycle_s: 600,
+            device_network_groups: halo_hailo::MAX_NETWORK_GROUPS,
+            network_group_reserve: 0,
+            device_mem_mb: 0,
+            device_mem_reserve_mb: 256,
             default_chat: "qwen3-vl-2b".into(),
             default_vlm: "qwen3-vl-2b".into(),
             default_asr: "whisper-small".into(),
@@ -270,8 +296,17 @@ impl Config {
                 Some(_) => {}
             }
         }
+        if self.network_group_reserve >= self.device_network_groups {
+            out.push(format!(
+                "network_group_reserve {} leaves none of the device's {} network groups: nothing can load",
+                self.network_group_reserve, self.device_network_groups
+            ));
+        }
         for m in &self.models {
             let id = &m.id;
+            if m.network_groups == Some(0) {
+                out.push(format!("{id}: network_groups 0 means counting them in the HEFs"));
+            }
             if m.kind != ModelKind::Detect && m.has_nms_settings() {
                 out.push(format!("{id}: the nms_* settings apply to detect nets only, ignored"));
             }
@@ -328,11 +363,17 @@ impl Config {
         (secs > 0).then(|| Duration::from_secs(secs))
     }
 
-    /// How long every loaded ASR/LLM/VLM must sit idle before halod
-    /// restarts to free the device.
+    /// How long every loaded GenAI model must sit idle before halod
+    /// restarts to free the device (and a classic-net ASR model before it
+    /// is unloaded).
     pub fn genai_idle_recycle(&self) -> Option<Duration> {
         let secs = self.genai_idle_recycle_s;
         (secs > 0).then(|| Duration::from_secs(secs))
+    }
+
+    /// Network groups halod may use: the device's minus the reserve.
+    pub fn network_group_budget(&self) -> u32 {
+        self.device_network_groups.saturating_sub(self.network_group_reserve)
     }
 }
 
@@ -408,6 +449,51 @@ mod tests {
             (&example.default_chat, &example.default_vlm, &example.default_asr),
             (&seed.default_chat, &seed.default_vlm, &seed.default_asr)
         );
+        assert_eq!(
+            (
+                example.device_network_groups,
+                example.network_group_reserve,
+                example.device_mem_mb,
+                example.device_mem_reserve_mb
+            ),
+            (
+                seed.device_network_groups,
+                seed.network_group_reserve,
+                seed.device_mem_mb,
+                seed.device_mem_reserve_mb
+            )
+        );
+    }
+
+    #[test]
+    fn device_budget_settings() {
+        let c = Config::default();
+        assert_eq!((c.device_network_groups, c.network_group_budget()), (26, 26));
+        let c: Config = serde_json::from_str(
+            r#"{"network_group_reserve":2,"models":[
+                {"id":"a","kind":"asr","hef":"a/cohere.json","network_groups":14,"device_mb":700},
+                {"id":"z","kind":"detect","hef":"z.hef","network_groups":0}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.network_group_budget(), 24);
+        assert_eq!(c.models[0].network_groups, Some(14));
+        let warnings = c.warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w == "z: network_groups 0 means counting them in the HEFs"),
+            "{warnings:?}"
+        );
+        let c = Config {
+            network_group_reserve: 30,
+            ..Config::default()
+        };
+        assert_eq!(c.network_group_budget(), 0);
+        assert!(c.warnings()[0].contains("nothing can load"), "{:?}", c.warnings());
+        // Unset, it stays out of a written config.
+        let v = serde_json::to_value(ModelSpec::new("x", ModelKind::Detect, "x.hef")).unwrap();
+        assert!(v.get("network_groups").is_none(), "{v}");
     }
 
     #[test]
