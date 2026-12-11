@@ -133,8 +133,8 @@ fn codec_name(id: &symphonia::core::codecs::audio::AudioCodecId) -> String {
 }
 
 /// Downmixes interleaved audio to mono and resamples it to 16 kHz as it
-/// arrives.
-struct Mono16k {
+/// arrives (also used for Wyoming's PCM chunks).
+pub struct Mono16k {
     rate: u32,
     channels: usize,
     resampler: Option<Fft<f32>>,
@@ -146,7 +146,7 @@ struct Mono16k {
 }
 
 impl Mono16k {
-    fn new(rate: u32, channels: usize) -> Result<Self, DecodeError> {
+    pub fn new(rate: u32, channels: usize) -> Result<Self, DecodeError> {
         if rate == 0 || channels == 0 {
             return Err(DecodeError::Invalid(format!("{rate} Hz, {channels} channels")));
         }
@@ -166,7 +166,9 @@ impl Mono16k {
         })
     }
 
-    fn push(&mut self, interleaved: &[f32]) -> Result<(), DecodeError> {
+    /// Whole frames of interleaved samples (a trailing partial frame is
+    /// dropped).
+    pub fn push(&mut self, interleaved: &[f32]) -> Result<(), DecodeError> {
         let n = self.channels as f32;
         let mono = interleaved
             .chunks_exact(self.channels)
@@ -198,7 +200,8 @@ impl Mono16k {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<f32>, DecodeError> {
+    /// The 16 kHz mono audio, the resampler's delay flushed out.
+    pub fn finish(mut self) -> Result<Vec<f32>, DecodeError> {
         let Some(rs) = &self.resampler else {
             return Ok(self.out);
         };

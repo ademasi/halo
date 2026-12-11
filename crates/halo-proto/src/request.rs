@@ -24,7 +24,7 @@ pub struct RequestRecord {
     pub id: String,
     pub kind: ModelKind,
     pub model: String,
-    /// Client address, `ip:port`.
+    /// Client address, `ip:port`; `wyoming ip:port` for a Wyoming client.
     pub peer: String,
     pub started_at: u64,
     #[serde(default)]

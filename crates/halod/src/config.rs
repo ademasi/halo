@@ -44,6 +44,32 @@ pub struct Config {
     /// one, Qwen3-VL-2B tends to answer image questions in Chinese.
     pub default_system_prompt: String,
     pub models: Vec<ModelSpec>,
+    /// Wyoming speech-to-text server (Home Assistant's Assist); None = off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wyoming: Option<WyomingConfig>,
+}
+
+/// The `wyoming` section. Wyoming has no authentication: anyone who reaches
+/// `listen` can transcribe, so it defaults to loopback.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WyomingConfig {
+    pub listen: String,
+    /// ASR model for requests that name no catalog asr model; "" =
+    /// `default_asr`.
+    pub model: String,
+}
+
+/// Default `wyoming.listen`: Wyoming's usual ASR port, loopback only.
+pub const WYOMING_LISTEN: &str = "127.0.0.1:10300";
+
+impl Default for WyomingConfig {
+    fn default() -> Self {
+        Self {
+            listen: WYOMING_LISTEN.into(),
+            model: String::new(),
+        }
+    }
 }
 
 /// The built-in `default_system_prompt`.
@@ -191,6 +217,7 @@ impl Default for Config {
             default_asr: "whisper-small".into(),
             default_system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             models: seed_catalog(),
+            wyoming: None,
         }
     }
 }
@@ -250,6 +277,33 @@ fn seed_catalog() -> Vec<ModelSpec> {
     genai.chain(zoo).collect()
 }
 
+impl WyomingConfig {
+    fn warnings(&self, cfg: &Config) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.model.is_empty() {
+            match cfg.named(&self.model) {
+                None => out.push(format!(
+                    "wyoming.model \"{}\" is not in the catalog, using default_asr",
+                    self.model
+                )),
+                Some(m) if m.kind != ModelKind::Asr => out.push(format!(
+                    "wyoming.model \"{}\" is a {} model, using default_asr",
+                    self.model, m.kind
+                )),
+                Some(_) => {}
+            }
+        }
+        if let Ok(addr) = self.listen.parse::<std::net::SocketAddr>()
+            && !addr.ip().is_loopback()
+        {
+            out.push(format!(
+                "wyoming.listen {addr} is not loopback: Wyoming has no authentication, anyone who reaches it can transcribe"
+            ));
+        }
+        out
+    }
+}
+
 impl Config {
     pub fn default_path() -> PathBuf {
         dirs::config_dir()
@@ -295,6 +349,9 @@ impl Config {
                 Some(m) if !kinds.contains(&m.kind) => out.push(format!("{key} \"{id}\" is a {} model", m.kind)),
                 Some(_) => {}
             }
+        }
+        if let Some(w) = &self.wyoming {
+            out.extend(w.warnings(self));
         }
         if self.network_group_reserve >= self.device_network_groups {
             out.push(format!(
@@ -342,6 +399,14 @@ impl Config {
 
     pub fn model(&self, id: &str) -> Option<&ModelSpec> {
         self.models.iter().find(|m| m.id == id)
+    }
+
+    /// The model with this id or alias, case-insensitively.
+    pub fn named(&self, name: &str) -> Option<&ModelSpec> {
+        let name = name.trim();
+        self.models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(name) || m.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
     }
 
     /// Where a model's HEF lives on disk.
@@ -586,6 +651,34 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&c.models[1]).unwrap()["nms_max_boxes_per_class"],
             20
+        );
+    }
+
+    #[test]
+    fn wyoming_section() {
+        let c = Config::default();
+        assert_eq!(c.wyoming, None, "off by default");
+        assert!(serde_json::to_value(&c).unwrap().get("wyoming").is_none());
+        let c: Config = serde_json::from_str(r#"{"wyoming":{}}"#).unwrap();
+        let w = c.wyoming.as_ref().unwrap();
+        assert_eq!((w.listen.as_str(), w.model.as_str()), ("127.0.0.1:10300", ""));
+        assert!(c.warnings().is_empty(), "{:?}", c.warnings());
+        let c: Config = serde_json::from_str(r#"{"wyoming":null}"#).unwrap();
+        assert_eq!(c.wyoming, None);
+
+        let c: Config =
+            serde_json::from_str(r#"{"wyoming":{"listen":"0.0.0.0:10301","model":"qwen3-vl-2b"}}"#).unwrap();
+        assert_eq!(
+            c.warnings(),
+            [
+                "wyoming.model \"qwen3-vl-2b\" is a vlm model, using default_asr",
+                "wyoming.listen 0.0.0.0:10301 is not loopback: Wyoming has no authentication, anyone who reaches it can transcribe",
+            ]
+        );
+        let c: Config = serde_json::from_str(r#"{"wyoming":{"listen":"[::1]:10300","model":"nope"}}"#).unwrap();
+        assert_eq!(
+            c.warnings(),
+            ["wyoming.model \"nope\" is not in the catalog, using default_asr"]
         );
     }
 

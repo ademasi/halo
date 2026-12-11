@@ -4,7 +4,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
-use halo_proto::{DeviceStatus, Event, ModelInfo, ModelState, Status, now_ms};
+use halo_proto::{DeviceStatus, Event, ModelInfo, ModelState, Status, WyomingStatus, now_ms};
 
 use super::{Interrupt, next_of};
 use crate::api::Client;
@@ -41,7 +41,19 @@ pub async fn models<O: Write, E: Write>(client: &Client, out: &mut Out<O, E>) ->
     if let Some(line) = device_line(&status.device) {
         out.result(&text::truncate(&line, cols));
     }
+    if let Some(w) = &status.wyoming {
+        out.result(&text::truncate(&wyoming_line(w), cols));
+    }
     Ok(())
+}
+
+/// `Wyoming: tcp://127.0.0.1:10300 → fluid-speech-pro, 1 connection`.
+pub fn wyoming_line(w: &WyomingStatus) -> String {
+    let plural = if w.connections == 1 { "" } else { "s" };
+    format!(
+        "Wyoming: tcp://{} → {}, {} connection{plural}",
+        w.listen, w.model, w.connections
+    )
 }
 
 /// `Hailo: 23 of 26 network groups in use, 3.9 GB of device memory free`;
@@ -326,6 +338,21 @@ mod tests {
             device_line(&d).unwrap(),
             "Hailo: 23 of 26 network groups in use, 3.9 GB of device memory free"
         );
+    }
+
+    #[test]
+    fn wyoming_listener_line() {
+        let mut w = WyomingStatus {
+            listen: "127.0.0.1:10300".into(),
+            model: "fluid-speech-pro".into(),
+            connections: 1,
+        };
+        assert_eq!(
+            wyoming_line(&w),
+            "Wyoming: tcp://127.0.0.1:10300 → fluid-speech-pro, 1 connection"
+        );
+        w.connections = 0;
+        assert!(wyoming_line(&w).ends_with(", 0 connections"));
     }
 
     #[test]

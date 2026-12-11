@@ -40,7 +40,8 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use halo_hailo::{AsrOptions, Device, GenParams, GenStats, Segment};
 use halo_proto::{
-    DeviceStatus, Event, ModelInfo, ModelKind, ModelState, RequestRecord, RequestState, Status, VisionTask, now_ms,
+    DeviceStatus, Event, ModelInfo, ModelKind, ModelState, RequestRecord, RequestState, Status, VisionTask,
+    WyomingStatus, now_ms,
 };
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -347,6 +348,8 @@ struct Inner {
     device_memory: Mutex<(Option<(u64, u64)>, u32)>,
     /// Unix ms.
     started_at: u64,
+    /// The Wyoming listener, shown in the status.
+    wyoming: Mutex<Option<WyomingStatus>>,
 }
 
 impl Manager {
@@ -411,6 +414,7 @@ impl Manager {
             device_memory: Mutex::new((None, MEMORY_READ_EVERY)),
             opts,
             started_at: now_ms(),
+            wyoming: Mutex::new(None),
         };
         Arc::new(Self { inner: Arc::new(inner) })
     }
@@ -628,6 +632,18 @@ impl Manager {
         }
     }
 
+    /// Show the Wyoming listener in the status (None: it is off).
+    pub fn set_wyoming(&self, status: Option<WyomingStatus>) {
+        *self.inner.wyoming.lock() = status;
+    }
+
+    /// Change the Wyoming listener's status shown, if it is on.
+    pub fn update_wyoming(&self, f: impl FnOnce(&mut WyomingStatus)) {
+        if let Some(w) = self.inner.wyoming.lock().as_mut() {
+            f(w);
+        }
+    }
+
     /// (h, w, c) VLM input frame, known once the model is loaded.
     pub fn frame_shape(&self, model: &str) -> Option<(u32, u32, u32)> {
         self.inner.with_slot(model, |s| s.frame_shape).flatten()
@@ -812,6 +828,7 @@ impl Inner {
             models,
             active: records.active(),
             recent: records.recent(),
+            wyoming: self.wyoming.lock().clone(),
         }
     }
 

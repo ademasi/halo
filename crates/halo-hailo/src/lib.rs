@@ -46,6 +46,69 @@ pub fn manifest_hefs(path: &Path) -> Option<Vec<PathBuf>> {
     Some(m.nets().into_iter().map(|n| m.path(&n.hef)).collect())
 }
 
+/// The speech-to-text models halod runs, told apart by their catalog file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrFamily {
+    /// A Whisper HEF on HailoRT's GenAI API.
+    Whisper,
+    /// A Cohere Transcribe manifest (`cohere.json`).
+    Cohere,
+    /// A Parakeet TDT manifest (`parakeet.json`, `"kind": "parakeet-tdt"`).
+    Parakeet,
+}
+
+/// Which ASR family the catalog file `path` of an asr model holds: a JSON
+/// manifest is Parakeet's or Cohere's (as `open_asr` decides), anything else
+/// a Whisper HEF.
+pub fn asr_family(path: &Path) -> AsrFamily {
+    if !is_manifest(path) {
+        AsrFamily::Whisper
+    } else if parakeet::is_parakeet_manifest(path) {
+        AsrFamily::Parakeet
+    } else {
+        AsrFamily::Cohere
+    }
+}
+
+/// The languages Whisper transcribes, as its tokenizer names them (the
+/// multilingual checkpoints up to large-v2).
+pub const WHISPER_LANGUAGES: [&str; 99] = [
+    "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it", "id", "hi", "fi",
+    "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur", "hr", "bg", "lt", "la", "mi", "ml",
+    "cy", "sk", "te", "fa", "lv", "bn", "sr", "az", "sl", "kn", "et", "mk", "br", "eu", "is", "hy", "ne", "mn", "bs",
+    "kk", "sq", "sw", "gl", "mr", "pa", "si", "km", "sn", "yo", "so", "af", "oc", "ka", "be", "tg", "sd", "gu", "am",
+    "yi", "lo", "uz", "fo", "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl", "mg", "as", "tt", "haw", "ln",
+    "ha", "ba", "jw", "su",
+];
+
+/// The 25 European languages of parakeet-tdt-0.6b-v3 and its fine-tunes.
+pub const PARAKEET_LANGUAGES: [&str; 25] = [
+    "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt",
+    "ro", "ru", "sk", "sl", "sv", "uk",
+];
+
+/// The languages an ASR model transcribes, as ISO-639-1 codes: Whisper's
+/// 99, Parakeet's 25, the prompt languages of a Cohere manifest (empty if
+/// it cannot be read). Read from the files, not the device.
+pub fn asr_languages(path: &Path) -> Vec<String> {
+    let owned = |codes: &[&str]| codes.iter().map(|&c| c.to_owned()).collect();
+    match asr_family(path) {
+        AsrFamily::Whisper => owned(&WHISPER_LANGUAGES),
+        AsrFamily::Parakeet => owned(&PARAKEET_LANGUAGES),
+        AsrFamily::Cohere => {
+            #[derive(serde::Deserialize)]
+            struct Prompts {
+                prompts: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+            }
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Prompts>(&t).ok())
+                .map(|p| p.prompts.into_keys().filter(|l| l != "auto").collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
 /// True if the model runs on HailoRT's GenAI API: Whisper HEFs, LLMs and
 /// VLMs. Those give their device back only when the process exits. Classic
 /// nets (vision nets, and ASR models given as a manifest) are freed when
@@ -326,4 +389,32 @@ pub fn hailort_version() -> Result<String> {
 /// The fake device used by tests and `halod --fake`.
 pub fn open_fake() -> Arc<dyn Device> {
     Arc::new(fake::FakeDevice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asr_families_and_languages() {
+        let dir = std::env::temp_dir().join(format!("halo-asr-langs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cohere = dir.join("cohere.json");
+        std::fs::write(&cohere, r#"{"model":"c","prompts":{"auto":[1],"fr":[2],"en":[3]}}"#).unwrap();
+        let parakeet = dir.join("parakeet.json");
+        std::fs::write(&parakeet, r#"{"model":"p","kind":"parakeet-tdt"}"#).unwrap();
+        let whisper = dir.join("Whisper-Small.hef");
+
+        assert_eq!(asr_family(&whisper), AsrFamily::Whisper);
+        assert_eq!(asr_family(&cohere), AsrFamily::Cohere);
+        assert_eq!(asr_family(&parakeet), AsrFamily::Parakeet);
+        assert_eq!(asr_languages(&cohere), ["en", "fr"]);
+        let p = asr_languages(&parakeet);
+        assert!(p.len() == 25 && p.contains(&"fr".into()) && p.contains(&"en".into()));
+        let w = asr_languages(&whisper);
+        assert!(w.len() == 99 && w[..2] == ["en", "zh"]);
+        // Unreadable manifest: no languages known.
+        assert!(asr_languages(&dir.join("missing.json")).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

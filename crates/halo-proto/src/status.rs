@@ -67,6 +67,21 @@ pub struct Status {
     pub active: Vec<RequestRecord>,
     /// Finished requests, newest first.
     pub recent: Vec<RequestRecord>,
+    /// The Wyoming speech-to-text listener, when it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wyoming: Option<WyomingStatus>,
+}
+
+/// halod's Wyoming listener (Home Assistant's Assist speech-to-text).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WyomingStatus {
+    /// The address it listens on, e.g. `127.0.0.1:10300`.
+    pub listen: String,
+    /// ASR model for requests that name none.
+    pub model: String,
+    /// Clients connected now.
+    #[serde(default)]
+    pub connections: u32,
 }
 
 #[cfg(test)]
@@ -100,6 +115,11 @@ mod tests {
             models: vec![ModelInfo::new("yolov8n", ModelKind::Detect, ModelState::Unloaded)],
             active: vec![],
             recent: vec![],
+            wyoming: Some(WyomingStatus {
+                listen: "127.0.0.1:10300".into(),
+                model: "fluid-speech-pro".into(),
+                connections: 1,
+            }),
         };
         round_trip(&s);
     }
@@ -114,5 +134,6 @@ mod tests {
         assert_eq!(s.device.mem_used_mb, None);
         assert_eq!((s.device.network_groups_used, s.device.network_groups_max), (0, 0));
         assert_eq!(s.device.mem_free_mb, None);
+        assert_eq!(s.wyoming, None);
     }
 }

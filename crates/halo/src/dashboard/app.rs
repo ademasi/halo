@@ -575,6 +575,7 @@ pub(crate) mod tests {
             ],
             active: vec![asr, chat],
             recent: vec![],
+            wyoming: None,
         }
     }
 

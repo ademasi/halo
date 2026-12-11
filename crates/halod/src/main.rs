@@ -73,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {listen}"))?;
     info!("listening on http://{}", listener.local_addr()?);
+    halod::wyoming::start(&state).await?;
 
     // Close the models first (their requests end aborted), then give SSE
     // clients, which never hang up on their own, 5 s.

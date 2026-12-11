@@ -10,6 +10,7 @@ pub mod manager;
 pub mod routes;
 pub mod state;
 pub mod toolcall;
+pub mod wyoming;
 
 use std::sync::Arc;
 

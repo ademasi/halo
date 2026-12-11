@@ -229,7 +229,8 @@ fn detail_cell(m: &ModelInfo, now_ms: u64, t: &Theme) -> (String, Style) {
 }
 
 /// `● 1 active / 0 queued / 12 done · up 2:13:05 · halod 0.1.0 · HAILO10H
-/// fw 5.4.0`, or the connection trouble, or halod restarting.
+/// fw 5.4.0 · wyoming :10300`, or the connection trouble, or halod
+/// restarting.
 fn status_line(app: &App, w: usize, now: Instant) -> Line<'static> {
     let t = &app.theme;
     let restarting = app.status.as_ref().and_then(|s| s.restarting.clone());
@@ -281,6 +282,10 @@ fn status_line(app: &App, w: usize, now: Instant) -> Line<'static> {
                 ),
                 t.dim(),
             ));
+            if let Some(w) = &s.wyoming {
+                let port = w.listen.rsplit_once(':').map_or(w.listen.as_str(), |(_, p)| p);
+                spans.push(Span::styled(format!(" · wyoming :{port}"), t.dim()));
+            }
             if *conn == Conn::Connecting {
                 spans.push(Span::styled(" · connecting events…", t.accent2()));
             }
@@ -599,6 +604,25 @@ mod tests {
                 "{rows:#?}"
             );
         }
+    }
+
+    #[test]
+    fn the_wyoming_listener_shows_in_the_status_line() {
+        let now = Instant::now();
+        let mut app = busy_app(now);
+        let mut s = app.status.clone().unwrap();
+        s.wyoming = Some(halo_proto::WyomingStatus {
+            listen: "127.0.0.1:10300".into(),
+            model: "fluid-speech-pro".into(),
+            connections: 0,
+        });
+        app.apply(Msg::Event(Event::Status(s)), now);
+        let rows = draw(&app, 160, 40, now);
+        assert!(
+            rows.iter()
+                .any(|r| r.starts_with("● ") && r.trim_end().ends_with("fw 5.4.0 · wyoming :10300")),
+            "{rows:#?}"
+        );
     }
 
     #[test]
