@@ -195,13 +195,17 @@ fn sliced_walk_matches_whole_window() {
     let s = enc_len(F);
     for nv in [1, 2, 5, 9, s - 1, s] {
         let enc: Vec<f32> = (0..s).flat_map(|f| [(f + 1) as f32, 0.0, 0.0, 0.0]).collect();
-        let (ids, frames, calls) = asr.walker.decode(&mut asr.nets, &enc, nv).unwrap();
-        assert_eq!((ids.clone(), frames), reference(nv, 3), "nv {nv}");
+        let w = asr.walker.decode(&mut asr.nets, &enc, nv).unwrap();
+        assert_eq!((w.ids.clone(), w.frames.clone()), reference(nv, 3), "nv {nv}");
         assert!(
-            calls >= ids.len().max(1),
-            "nv {nv}: {calls} calls for {} tokens",
-            ids.len()
+            w.calls >= w.ids.len().max(1),
+            "nv {nv}: {} calls for {} tokens",
+            w.calls,
+            w.ids.len()
         );
+        if let Some(&last) = w.frames.last() {
+            assert!(w.end > last && w.end <= nv, "nv {nv}: end {} after {last}", w.end);
+        }
     }
 }
 
@@ -213,10 +217,10 @@ fn window_writes_masks_and_decodes() {
     let s = enc_len(F);
     assert_eq!(asr.window_len(), F * HOP);
     // 1.3 s: 130 mel frames, 17 encoder frames.
-    let (ids, frames, _, _) = asr.window(&tone(20800)).unwrap();
+    let (w, _) = asr.window(&tone(20800)).unwrap();
     let nv = enc_len(130);
     assert_eq!(nv, 17);
-    assert_eq!((ids, frames), reference(nv, 3));
+    assert_eq!((w.ids, w.frames), reference(nv, 3));
     let n = &asr.nets;
     assert_eq!(n.ins[0][1].iter().sum::<f32>(), 65.0); // m1
     assert_eq!(n.ins[0][2].iter().sum::<f32>(), 33.0); // m2

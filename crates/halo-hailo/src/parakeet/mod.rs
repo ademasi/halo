@@ -209,6 +209,18 @@ pub(crate) struct Walker {
     pub(crate) step: Step,
 }
 
+/// One window's greedy TDT result.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Walk {
+    pub ids: Vec<u32>,
+    /// Encoder frame each token was emitted at.
+    pub frames: Vec<usize>,
+    /// The frame after the last token (its frame plus its duration).
+    pub end: usize,
+    /// Decoder step calls.
+    pub calls: usize,
+}
+
 struct StepOut {
     state: [Vec<f32>; 4],
     ltok: Vec<f32>,
@@ -256,8 +268,8 @@ impl Walker {
     /// stays on the frame, at most `max_symbols` times in a row). A call is
     /// made per emitted token, with the slice starting at the next frame to
     /// read, and with the same inputs again when a run of blanks leaves the
-    /// slice. -> (ids, frames, decoder calls).
-    pub(crate) fn decode<N: Nets>(&self, n: &mut N, enc: &[f32], nv: usize) -> Result<(Vec<u32>, Vec<usize>, usize)> {
+    /// slice.
+    pub(crate) fn decode<N: Nets>(&self, n: &mut N, enc: &[f32], nv: usize) -> Result<Walk> {
         let (p, w, v) = (self.p, self.w, self.v);
         let nd = self.durations.len();
         let blank = v - 1;
@@ -271,7 +283,7 @@ impl Walker {
         let (mut t, mut t0, mut sym) = (0usize, 0usize, 0usize);
         self.call(n, &emb_in, &st_in, enc, 0, &mut out)?;
         let mut calls = 1;
-        let (mut ids, mut frames) = (Vec::new(), Vec::new());
+        let (mut ids, mut frames, mut end) = (Vec::new(), Vec::new(), 0);
         while t < nv && ids.len() < MAX_TOKENS {
             if t >= t0 + w {
                 t0 = t;
@@ -298,6 +310,7 @@ impl Walker {
                 t += dur;
                 sym = 0;
             }
+            end = t.max(frames[frames.len() - 1] + 1).min(nv);
             emb_in.copy_from_slice(&self.embed[k * p..(k + 1) * p]);
             st_in.clone_from(&out.state);
             if t < nv && ids.len() < MAX_TOKENS {
@@ -306,7 +319,12 @@ impl Walker {
                 calls += 1;
             }
         }
-        Ok((ids, frames, calls))
+        Ok(Walk {
+            ids,
+            frames,
+            end,
+            calls,
+        })
     }
 }
 
@@ -453,9 +471,8 @@ impl<N: Nets> ParakeetAsr<N> {
         self.frames * HOP
     }
 
-    /// Transcribes one window (at most [`Self::window_len`] samples): token
-    /// ids, the encoder frame of each, decoder calls, timings.
-    pub fn window(&mut self, audio: &[f32]) -> Result<(Vec<u32>, Vec<usize>, usize, WindowTimes)> {
+    /// Transcribes one window (at most [`Self::window_len`] samples).
+    pub fn window(&mut self, audio: &[f32]) -> Result<(Walk, WindowTimes)> {
         let (nf, s, c) = (self.frames, self.s, self.c);
         let mut t = WindowTimes::default();
         let t0 = Instant::now();
@@ -467,7 +484,7 @@ impl<N: Nets> ParakeetAsr<N> {
         let v3 = enc_len(nv).min(s);
         t.mel = ms_since(t0);
         if nv < 2 {
-            return Ok((Vec::new(), Vec::new(), 0, t));
+            return Ok((Walk::default(), t));
         }
         let t1 = Instant::now();
         let n = &mut self.nets;
@@ -507,9 +524,9 @@ impl<N: Nets> ParakeetAsr<N> {
         n.get(1 + nb, self.blocks[nb - 1].y.i, &mut enc)?;
         t.encoder = ms_since(t1);
         let t2 = Instant::now();
-        let (ids, frames, calls) = self.walker.decode(&mut self.nets, &enc, v3)?;
+        let walk = self.walker.decode(&mut self.nets, &enc, v3)?;
         t.decoder = ms_since(t2);
-        Ok((ids, frames, calls, t))
+        Ok((walk, t))
     }
 }
 
@@ -540,22 +557,26 @@ impl<N: Nets> Asr for ParakeetAsr<N> {
             chunked::RETRY_PENALTY,
             sink,
             |audio, _penalty| {
-                let (ids, frames, calls, t) = self.window(audio)?;
-                let text = self.vocab.decode(&ids);
+                let (w, t) = self.window(audio)?;
+                let text = self.vocab.decode(&w.ids);
                 if self.debug {
                     eprintln!(
-                        "parakeet: {} samples, {} tokens, {calls} decoder calls, mel {:.1} encoder {:.1} decoder {:.1} ms, ids {ids:?}",
+                        "parakeet: {} samples, {} tokens, {} decoder calls, mel {:.1} encoder {:.1} decoder {:.1} ms, ids {:?}",
                         audio.len(),
-                        ids.len(),
+                        w.ids.len(),
+                        w.calls,
                         t.mel,
                         t.encoder,
-                        t.decoder
+                        t.decoder,
+                        w.ids
                     );
                 }
+                // Times from the token frames: the first token's frame to the
+                // frame after the last one (the whole window if empty).
                 let len = audio.len() as f32 / SAMPLE_RATE as f32;
-                let (start, end) = match (frames.first(), frames.last()) {
-                    (Some(&a), Some(&b)) => ((a as f32 * FRAME_S).min(len), ((b + 1) as f32 * FRAME_S).min(len)),
-                    _ => (0.0, len),
+                let (start, end) = match w.frames.first() {
+                    Some(&a) => ((a as f32 * FRAME_S).min(len), (w.end as f32 * FRAME_S).min(len)),
+                    None => (0.0, len),
                 };
                 Ok(vec![Segment { start, end, text }])
             },
