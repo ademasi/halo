@@ -14,6 +14,7 @@ pub mod cohere;
 pub mod fake;
 #[cfg(feature = "hailo")]
 mod hailo;
+pub mod parakeet;
 
 pub use halo_proto::Segment;
 

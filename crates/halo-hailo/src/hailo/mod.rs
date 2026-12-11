@@ -10,6 +10,7 @@ mod cohere;
 mod genai;
 mod llm;
 mod net;
+mod parakeet;
 mod prompt;
 mod template;
 mod tensor;
@@ -156,9 +157,13 @@ impl Device for HailoDevice {
         err.check(status).ok().map(|_| celsius)
     }
 
-    /// A HEF is Hailo's GenAI Whisper; a `cohere.json` manifest is Cohere
-    /// Transcribe as classic nets.
+    /// A HEF is Hailo's GenAI Whisper; a JSON manifest is Cohere Transcribe
+    /// (`cohere.json`) or a Parakeet TDT model (`parakeet.json`, `"kind":
+    /// "parakeet-tdt"`) as classic nets.
     fn open_asr(&self, hef: &Path) -> Result<Box<dyn Asr>> {
+        if cohere::is_manifest(hef) && crate::parakeet::is_parakeet_manifest(hef) {
+            return parakeet::open_asr(&self.dev, hef);
+        }
         if cohere::is_manifest(hef) {
             return cohere::open_asr(&self.dev, hef);
         }
@@ -185,7 +190,13 @@ impl Device for HailoDevice {
     fn host_mb_estimate(&self, hef: &Path) -> u64 {
         const STREAMED_HEF_MB: u64 = 400;
         if let Some(mb) = cohere::is_manifest(hef)
-            .then(|| cohere::host_mb_estimate(hef))
+            .then(|| {
+                if crate::parakeet::is_parakeet_manifest(hef) {
+                    parakeet::host_mb_estimate(hef)
+                } else {
+                    cohere::host_mb_estimate(hef)
+                }
+            })
             .flatten()
         {
             return mb;
