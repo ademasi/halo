@@ -20,8 +20,10 @@ const LOG_GUARD: f64 = 1.0 / 16_777_216.0; // 2^-24
 const EPS: f64 = 1e-5;
 
 pub struct Mel {
-    /// [N_BINS][N_MELS]
-    filters: Vec<f64>,
+    /// Per FFT bin, its non-zero filter weights as (band, weight): a slaney
+    /// bank touches at most two bands per bin, and skipping exact zeros
+    /// leaves every sum bit-identical (same order, `x + 0.0 == x`).
+    filters: Vec<Vec<(usize, f64)>>,
     window: [f64; N_FFT],
     fft: Fft,
 }
@@ -41,7 +43,18 @@ impl Mel {
             *w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / (WIN - 1) as f64).cos();
         }
         Ok(Self {
-            filters: filters.iter().map(|&v| f64::from(v)).collect(),
+            filters: filters
+                .as_chunks::<N_MELS>()
+                .0
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .enumerate()
+                        .filter(|&(_, &v)| v != 0.0)
+                        .map(|(m, &v)| (m, f64::from(v)))
+                        .collect()
+                })
+                .collect(),
             window,
             fft: Fft::new(N_FFT),
         })
@@ -84,10 +97,9 @@ impl Mel {
                 power[k] = re[k] * re[k] + im[k] * im[k];
             }
             let row = &mut mel[t * N_MELS..(t + 1) * N_MELS];
-            for (k, &p) in power.iter().enumerate() {
-                let f = &self.filters[k * N_MELS..(k + 1) * N_MELS];
-                for m in 0..N_MELS {
-                    row[m] += p * f[m];
+            for (&p, f) in power.iter().zip(&self.filters) {
+                for &(m, w) in f {
+                    row[m] += p * w;
                 }
             }
             for v in row.iter_mut() {
