@@ -563,6 +563,9 @@ pub(crate) mod tests {
                 mem_used_est_mb: 3600,
                 mem_used_mb: None,
                 mem_total_mb: Some(8192),
+                network_groups_used: 0,
+                network_groups_max: 0,
+                mem_free_mb: None,
                 error: None,
             },
             models: vec![

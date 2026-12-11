@@ -4,7 +4,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
-use halo_proto::{Event, ModelInfo, ModelState, Status, now_ms};
+use halo_proto::{DeviceStatus, Event, ModelInfo, ModelState, Status, now_ms};
 
 use super::{Interrupt, next_of};
 use crate::api::Client;
@@ -21,7 +21,8 @@ const MAX_ID_W: usize = 32;
 const RESTART_WAIT: Duration = Duration::from_secs(600);
 
 pub async fn models<O: Write, E: Write>(client: &Client, out: &mut Out<O, E>) -> anyhow::Result<()> {
-    let models = client.status().await?.models;
+    let status = client.status().await?;
+    let models = status.models;
     if out.json {
         out.result(&serde_json::to_string_pretty(&models)?);
         return Ok(());
@@ -37,17 +38,40 @@ pub async fn models<O: Write, E: Write>(client: &Client, out: &mut Out<O, E>) ->
     for m in &models {
         out.result(&text::truncate(&model_line(m, width, now), cols));
     }
+    if let Some(line) = device_line(&status.device) {
+        out.result(&text::truncate(&line, cols));
+    }
     Ok(())
 }
 
-/// `vlm      qwen3-vl-2b    ready      used 2m ago  4.6 tok/s`: the state
-/// is the model's actual one (loaded means ready or busy).
+/// `Hailo: 23 of 26 network groups in use, 3.9 GB of device memory free`;
+/// None from servers without a device budget.
+pub fn device_line(d: &DeviceStatus) -> Option<String> {
+    if d.network_groups_max == 0 {
+        return None;
+    }
+    let mut line = format!(
+        "Hailo: {} of {} network groups in use",
+        d.network_groups_used, d.network_groups_max
+    );
+    if let Some(free) = d.mem_free_mb {
+        line += &format!(", {} of device memory free", fmt::mb(free));
+    }
+    Some(line)
+}
+
+/// `vlm      qwen3-vl-2b    ready       3 NG  3.3 GB  used 2m ago  4.6 tok/s`:
+/// the state is the model's actual one (loaded means ready or busy), then
+/// the network groups and device memory it takes on the device.
 pub fn model_line(m: &ModelInfo, width: usize, now_ms: u64) -> String {
     let state = match &m.state {
         ModelState::Downloading { progress } => format!("↓ {}", fmt::percent(*progress as f64)),
         s => s.name().to_owned(),
     };
     let mut line = format!("{:<8} {}  {state:<10}", m.kind, text::cell(&m.id, width, false));
+    if m.network_groups > 0 {
+        line += &format!(" {:>2} NG {:>7}", m.network_groups, fmt::mb(m.device_mb));
+    }
     if let Some(t) = m.last_used {
         line += &format!(" used {}", fmt::ago(now_ms, t));
     }
@@ -276,8 +300,32 @@ mod tests {
         let now = 1_000_000;
         m.last_used = Some(now - 125_000);
         assert_eq!(model_line(&m, 10, now), "detect   yolov8n     ready      used 2m ago");
-        let m = ModelInfo::new("qwen3-vl-2b", ModelKind::Vlm, ModelState::Unloaded);
+        m.network_groups = 1;
+        m.device_mb = 46;
+        assert_eq!(
+            model_line(&m, 10, now),
+            "detect   yolov8n     ready       1 NG   46 MB used 2m ago"
+        );
+        let mut m = ModelInfo::new("qwen3-vl-2b", ModelKind::Vlm, ModelState::Unloaded);
         assert_eq!(model_line(&m, 4, now), "vlm      qwe…  unloaded");
+        m.network_groups = 3;
+        m.device_mb = 3379;
+        assert_eq!(model_line(&m, 4, now), "vlm      qwe…  unloaded    3 NG  3.3 GB");
+    }
+
+    #[test]
+    fn device_budget_line() {
+        let mut d: DeviceStatus =
+            serde_json::from_str(r#"{"arch":"HAILO10H","fw":"5.5.0","host_mem_available_mb":1,"host_mem_total_mb":2}"#)
+                .unwrap();
+        assert_eq!(device_line(&d), None, "an older server");
+        (d.network_groups_used, d.network_groups_max) = (23, 26);
+        assert_eq!(device_line(&d).unwrap(), "Hailo: 23 of 26 network groups in use");
+        d.mem_free_mb = Some(4000);
+        assert_eq!(
+            device_line(&d).unwrap(),
+            "Hailo: 23 of 26 network groups in use, 3.9 GB of device memory free"
+        );
     }
 
     #[test]

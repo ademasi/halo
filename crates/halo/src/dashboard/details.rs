@@ -50,6 +50,10 @@ pub(super) fn model_details(app: &App, id: &str, w: usize, rows: usize, now_ms: 
     if m.device_mb > 0 {
         lines.push(field("Hailo", format!("~{} (estimate)", fmt::mb(m.device_mb)), t));
     }
+    if m.network_groups > 0 {
+        let s = if m.network_groups == 1 { "" } else { "s" };
+        lines.push(field("on device", format!("{} network group{s}", m.network_groups), t));
+    }
     if m.host_mb > 0 {
         let peak = format!("~{} of host RAM while loading (RAM guard)", fmt::mb(m.host_mb));
         lines.push(field("load peak", peak, t));

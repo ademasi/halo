@@ -83,6 +83,11 @@ fn header(app: &App, w: usize) -> Line<'static> {
         };
         parts.push((1, hailo, Style::new()));
     }
+    let (ng_used, ng_max) = (s.device.network_groups_used, s.device.network_groups_max);
+    if ng_max > 0 {
+        let style = if ng_used >= ng_max { t.warn() } else { Style::new() };
+        parts.push((2, format!("{ng_used}/{ng_max} NG"), style));
+    }
     if let Some(c) = s.device.temperature_c {
         let style = if c >= 85.0 { t.warn() } else { Style::new() };
         parts.push((3, format!("{c:.0}°C"), style));
@@ -522,6 +527,15 @@ mod tests {
             st.device.mem_total_mb = Some(7221);
         }
         assert!(header(&read, 160).to_string().contains(" · Hailo 5.1/7 GB · "));
+        // The device's network groups, from servers that budget them.
+        if let Some(st) = read.status.as_mut() {
+            (st.device.network_groups_used, st.device.network_groups_max) = (23, 26);
+        }
+        assert!(
+            header(&read, 160)
+                .to_string()
+                .contains(" · Hailo 5.1/7 GB · 23/26 NG · ")
+        );
         let (models, activity, status) = (find("Models (6)"), find("Activity"), find("● 2 active / 1 queued"));
         assert!(models < activity && activity < status);
         assert!(rows[models + 2].starts_with("❯  asr"), "cursor on the first model");
