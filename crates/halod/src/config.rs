@@ -223,9 +223,9 @@ impl Default for Config {
 }
 
 /// GenAI HEFs (names from hailo_model_zoo_genai `docs/MODELS.rst`).
-const GENAI_URL: &str = "https://dev-public.hailo.ai/v5.4.0/blob/";
+const GENAI_URL: &str = "https://dev-public.hailo.ai/v5.5.0/blob/";
 /// Classic vision HEFs from the Hailo model zoo.
-const ZOO_URL: &str = "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/";
+const ZOO_URL: &str = "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.5.0/hailo10h/";
 
 /// Host RAM to load an llm/vlm. HailoRT streams their HEFs to the device in
 /// 64 MB chunks: one process loading Whisper-Small, Qwen2.5-1.5B (2.4 GB HEF)
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(c.hef_path(small), c.models_dir.join("Whisper-Small.hef"));
         assert_eq!(
             small.url.as_deref(),
-            Some("https://dev-public.hailo.ai/v5.4.0/blob/Whisper-Small.hef")
+            Some("https://dev-public.hailo.ai/v5.5.0/blob/Whisper-Small.hef")
         );
     }
 

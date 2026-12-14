@@ -38,7 +38,9 @@ tokenizer.json   the model's tokenizer (decoding only)
 
 `open_asr` sees a `.json` manifest whose `kind` is `parakeet-tdt` and opens this backend (any other manifest is
 Cohere's). The DFC build and `scripts/20_model_dir.py` that writes the directory live in the model's own
-conversion repository.
+conversion repository. A ready directory is published at
+<https://huggingface.co/ademasi/fluid-speech-pro-hailo10h>: its encoder is 3 nets of 8 blocks
+(`enc00..enc02`), so it takes 6 network groups; halod reads the nets from the manifest either way.
 
 ## Configuration
 

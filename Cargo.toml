@@ -13,6 +13,8 @@ version = "0.1.0"
 edition = "2024"
 # The MSRV-aware resolver keeps dependencies buildable with this toolchain.
 rust-version = "1.97"
+license = "MIT"
+repository = "https://github.com/ademasi/halo"
 publish = false
 
 [workspace.dependencies]

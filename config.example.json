@@ -18,7 +18,7 @@
       "id": "whisper-small",
       "kind": "asr",
       "hef": "Whisper-Small.hef",
-      "url": "https://dev-public.hailo.ai/v5.4.0/blob/Whisper-Small.hef",
+      "url": "https://dev-public.hailo.ai/v5.5.0/blob/Whisper-Small.hef",
       "host_mb": 490,
       "aliases": [
         "whisper-1",
@@ -29,21 +29,21 @@
       "id": "whisper-base",
       "kind": "asr",
       "hef": "Whisper-Base.hef",
-      "url": "https://dev-public.hailo.ai/v5.4.0/blob/Whisper-Base.hef",
+      "url": "https://dev-public.hailo.ai/v5.5.0/blob/Whisper-Base.hef",
       "host_mb": 225
     },
     {
       "id": "whisper-tiny",
       "kind": "asr",
       "hef": "Whisper-Tiny.hef",
-      "url": "https://dev-public.hailo.ai/v5.4.0/blob/Whisper-Tiny.hef",
+      "url": "https://dev-public.hailo.ai/v5.5.0/blob/Whisper-Tiny.hef",
       "host_mb": 175
     },
     {
       "id": "qwen3-vl-2b",
       "kind": "vlm",
       "hef": "Qwen3-VL-2B-Instruct.hef",
-      "url": "https://dev-public.hailo.ai/v5.4.0/blob/Qwen3-VL-2B-Instruct.hef",
+      "url": "https://dev-public.hailo.ai/v5.5.0/blob/Qwen3-VL-2B-Instruct.hef",
       "host_mb": 400,
       "aliases": [
         "Qwen3-VL-2B-Instruct"
@@ -53,7 +53,7 @@
       "id": "qwen3-1.7b",
       "kind": "llm",
       "hef": "Qwen3-1.7B-Instruct.hef",
-      "url": "https://dev-public.hailo.ai/v5.4.0/blob/Qwen3-1.7B-Instruct.hef",
+      "url": "https://dev-public.hailo.ai/v5.5.0/blob/Qwen3-1.7B-Instruct.hef",
       "host_mb": 400,
       "aliases": [
         "Qwen3-1.7B-Instruct"
@@ -63,42 +63,42 @@
       "id": "yolov11s",
       "kind": "detect",
       "hef": "yolov11s.hef",
-      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/yolov11s.hef",
+      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.5.0/hailo10h/yolov11s.hef",
       "host_mb": 116
     },
     {
       "id": "yolov8n",
       "kind": "detect",
       "hef": "yolov8n.hef",
-      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/yolov8n.hef",
+      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.5.0/hailo10h/yolov8n.hef",
       "host_mb": 107
     },
     {
       "id": "yolov8m_pose",
       "kind": "pose",
       "hef": "yolov8m_pose.hef",
-      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/yolov8m_pose.hef",
+      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.5.0/hailo10h/yolov8m_pose.hef",
       "host_mb": 129
     },
     {
       "id": "yolov8s_pose",
       "kind": "pose",
       "hef": "yolov8s_pose.hef",
-      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/yolov8s_pose.hef",
+      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.5.0/hailo10h/yolov8s_pose.hef",
       "host_mb": 114
     },
     {
       "id": "scrfd_10g",
       "kind": "face",
       "hef": "scrfd_10g.hef",
-      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/scrfd_10g.hef",
+      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.5.0/hailo10h/scrfd_10g.hef",
       "host_mb": 105
     },
     {
       "id": "arcface_mobilefacenet",
       "kind": "embed",
       "hef": "arcface_mobilefacenet.hef",
-      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/arcface_mobilefacenet.hef",
+      "url": "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.5.0/hailo10h/arcface_mobilefacenet.hef",
       "host_mb": 103
     }
   ]

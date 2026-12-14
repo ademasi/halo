@@ -10,19 +10,25 @@ An inference server for the Hailo-10H M.2 AI accelerator, and a console client f
 - **`halo`** runs anywhere on the network: a live dashboard (models, running requests, logs) and
   one-shot commands (`chat`, `see`, `transcribe`, `detect`, `pose`, model control).
 
-Models are Hailo's precompiled HEFs: Qwen3-VL-2B answers every chat and image request, Whisper
-transcribes, and YOLO (objects and body pose), SCRFD and ArcFace serve the vision routes. Existing OpenAI or Anthropic
-clients work by pointing their base URL at halod.
+Most models are Hailo's precompiled HEFs: Qwen3-VL-2B answers every chat and image request, Whisper
+transcribes, and YOLO (objects and body pose), SCRFD and ArcFace serve the vision routes. Two more
+speech-to-text models run as classic nets compiled for the 10H, every layer on the chip:
+Parakeet TDT ([Fluid Speech Pro](https://huggingface.co/ademasi/fluid-speech-pro-hailo10h), 25
+European languages, model directory published on Hugging Face) and Cohere Transcribe 2.0 Nano
+(you compile it yourself). Existing OpenAI or Anthropic clients work by pointing their base URL at
+halod.
 
 Design, internals and what we learned about the Hailo-10H: [docs/design.md](docs/design.md).
 GenAI model files and sizes: [crates/halo-hailo/MODELS.md](crates/halo-hailo/MODELS.md).
+The two compiled ASR backends: [docs/parakeet-tdt.md](docs/parakeet-tdt.md),
+[docs/cohere-transcribe.md](docs/cohere-transcribe.md).
 
 ## Requirements
 
 Server (the Hailo host):
 
-- Linux with a Hailo-10H and its PCIe driver (`hailo1x_pci`) and firmware, version 5.4.0.
-- HailoRT 5.4.0 userspace: `libhailort` and its headers **including the GenAI C++ API**
+- Linux with a Hailo-10H and its PCIe driver (`hailo1x_pci`) and firmware, version 5.5.0.
+- HailoRT 5.5.0 userspace: `libhailort` and its headers **including the GenAI C++ API**
   (`hailo/genai/llm/llm.hpp`, `vlm/vlm.hpp`, `speech2text/speech2text.hpp`).
 - Read/write access to the device node (`/dev/h1x-0`), see [Install](#install).
 - A C++17 compiler.
@@ -185,13 +191,23 @@ turns colors off in one-shot output. Partial transcripts live in `$XDG_STATE_HOM
 | `yolov8m_pose` (default), `yolov8s_pose` | pose | `/halo/vision/pose` | < 1 s |
 | `scrfd_10g` | face | `/halo/vision/faces`, `/halo/vision/embed` (to find the face) | < 0.5 s |
 | `arcface_mobilefacenet` | embed | `/halo/vision/embed` | < 0.5 s |
+| `fluid-speech-pro` | asr (manifest) | transcriptions by name, Wyoming | see [docs](docs/parakeet-tdt.md) |
+| `cohere-transcribe-2-nano` | asr (manifest) | transcriptions by name, Wyoming | see [docs](docs/cohere-transcribe.md) |
 
 Every entry has a download URL. `halo pull <id>` (or `p` in the dashboard) downloads a missing
 HEF into `models_dir` on the server. To fetch them by hand instead:
 
-- GenAI models: `https://dev-public.hailo.ai/v5.4.0/blob/<file>`, e.g. `Whisper-Small.hef`,
+- GenAI models: `https://dev-public.hailo.ai/v5.5.0/blob/<file>`, e.g. `Whisper-Small.hef`,
   `Qwen3-VL-2B-Instruct.hef` (GET only; HEAD returns 404).
-- Vision nets: `https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.4.0/hailo10h/<id>.hef`.
+- Vision nets: `https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v5.5.0/hailo10h/<id>.hef`.
+
+The two manifest models are not in `config.example.json` and `halo pull` does not fetch them:
+
+- Fluid Speech Pro: clone the ready model directory (git-lfs) into `models_dir`, then add
+  `{"id": "fluid-speech-pro", "kind": "asr", "hef": "fluid-speech-pro/parakeet.json"}` to `models`:
+  `git clone https://huggingface.co/ademasi/fluid-speech-pro-hailo10h <models_dir>/fluid-speech-pro`.
+- Cohere Transcribe 2.0 Nano: no compiled HEFs are published; `tools/cohere_model_dir.py` builds the
+  directory from your own compile, see [docs/cohere-transcribe.md](docs/cohere-transcribe.md).
 
 Nothing is loaded when halod starts. Each model loads on its first request, which waits for the
 load. A classifier (e.g. `resnet_v1_18`, from the model zoo URL above) can be added to `models`
@@ -368,7 +384,7 @@ turn, 6.2 s for the last.
   answering again: ~3.5 s). Vision nets and manifest ASR models (Cohere, Parakeet) load and
   unload in-process, which gives their host RAM back but not their network groups (below).
 - **26 network groups per device.** HailoRT configures at most 26 network groups ("core ops")
-  on the device, for every process together: Cohere Transcribe takes 14, Parakeet 9,
+  on the device, for every process together: Cohere Transcribe takes 14, Parakeet 6 to 9 (by its number of encoder nets),
   Qwen3-VL-2B 3, Whisper and Qwen3-1.7B 2, a vision net 1. A model keeps them, and most of its
   device memory, from its first load until halod restarts, unloaded or not (HailoRT keeps every
   core op it configured; loading the same model again reuses them). Before a load halod checks
@@ -457,3 +473,8 @@ The client follows a small set of rules for terminal tools:
 - **One-shot commands** end with a `✓` or `✗` line (an error is a single `✗` line), with
   `--json` for machines and `-q` for scripts.
 - Render tests check every view at 60×20, 80×24 and 120×40.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Model files keep their own licenses (Hailo's HEFs, and CC-BY-4.0 for
+Fluid Speech Pro on Hugging Face).

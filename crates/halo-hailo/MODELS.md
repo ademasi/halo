@@ -1,7 +1,7 @@
-# GenAI models for the Hailo-10H (HailoRT 5.4.0)
+# GenAI models for the Hailo-10H (HailoRT 5.5.0; files and sizes first measured on 5.4.0)
 
 From `hailo-ai/hailo_model_zoo_genai` `docs/MODELS.rst`. Every file is at
-`https://dev-public.hailo.ai/v5.4.0/blob/<file>`. Use GET; HEAD returns 404.
+`https://dev-public.hailo.ai/v5.5.0/blob/<file>`. Use GET; HEAD returns 404.
 A ranged GET (`Range: bytes=0-0`) returns the total size in `Content-Range`.
 Sizes below come from that header, checked in 2026-10; downloaded files
 matched them byte for byte.
